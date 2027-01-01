@@ -1,66 +1,117 @@
 # Bloody Factory
 
-Turn a brief into a project you can inspect, edit and keep. Bloody Factory proposes a file list, waits for your approval, writes each file and asks the model to review the result. Download the project as a ZIP from the local studio or use the command line.
+A persistent build queue for AI agents. Give each worker a coding CLI or a local or hosted model. Other agents submit jobs, check progress and collect patches or project archives. Workers wait for the next job, even when nobody has a browser open.
 
-Use it for small apps, websites, documents, data sets, SVG designs and systems projects. The Blood engine handles the prompts, file rules and review decisions. Python connects to local or hosted models and serves the studio.
+Run one or more workers on the same always-on Linux host. Each worker handles one job at a time. Idle workers make no model calls.
 
-## Try it without a model
+## Start a coding worker
 
-On Linux, install [Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30) with Clang, GNU Make and Python 3.10 or later. No Python packages are needed.
+Install Git, Python 3.10+ with SQLite and your preferred coding agent. Use a dedicated account with the access that agent needs. The CLI route uses only the Python standard library and Git.
 
 ```sh
 git clone https://github.com/bloody-solutions/bloody-factory.git
 cd bloody-factory
-make studio
+python3 factory.py worker --queue code --agent /absolute/path/to/your-agent run
 ```
 
-Open [the studio](http://127.0.0.1:8765/). Choose **Plan demo**, check the three files, then select **Build project** and **Download ZIP**. Extract the archive and open `index.html` to try the balcony watering planner.
+Replace the example command with your agent's non-interactive command. It must read a prompt from standard input, make changes in its current directory and exit. Put `--agent` last. The worker passes its arguments literally. Submissions cannot choose an executable.
 
-The offline demo uses a fixed example. It exercises planning validation, file inspection and export with no model requests. To create your own project, stop the studio with Ctrl+C and choose a model.
-
-## Connect a model
-
-Use an OpenAI-compatible Chat Completions endpoint with JSON object mode. Give the API prefix only. The client adds `/chat/completions`. Choose a model with enough context for the brief, plan and generated files together.
-
-**Local model.** Start your local server, then replace `your-model` with an installed model name.
+From a second terminal or another agent on the same host, submit a job.
 
 ```sh
-BLOODY_MODEL=your-model make studio
+python3 factory.py submit --queue code --key clock-01 'Build a world clock with Dublin and Tokyo times'
+python3 factory.py jobs --queue code
 ```
 
-The default API base is `http://127.0.0.1:11434/v1`. Set `BLOODY_BASE_URL` to change it. Plain HTTP is limited to loopback.
-
-**Hosted model.** In Bash, replace the example URL and model with your provider's values. Enter the key at the hidden prompt. Keep it out of the brief and repository.
-
-```bash
-export BLOODY_BASE_URL=https://api.example.com/v1
-export BLOODY_MODEL=your-model
-read -rs -p 'API key? ' BLOODY_API_KEY
-export BLOODY_API_KEY
-make studio
-unset BLOODY_API_KEY
-```
-
-Planning sends your brief and project type to the configured endpoint. Building sends the plan and project files too. A hosted service may charge for each request. Planning takes one request. For N files, generation and review take N + 1 more, with up to another N + 1 for one round of revisions. If the second review still finds problems, the studio displays them alongside the download.
-
-## Command line
-
-Run `make` once. The CLI reads the same environment variables. Use `--plan-only` for JSON output, or leave it off to review the proposal interactively.
+The commands print JSON. Use the returned `id` to check the result and export it.
 
 ```sh
-python3 factory.py create 'Design an accessible SVG icon set for a weather station' --kind design --plan-only
-python3 factory.py create 'Write a CSV sample and a data dictionary for a bicycle counter' --kind data -o bikes.zip
-python3 factory.py create - --kind app --yes -o app.zip < brief.txt
-python3 factory.py demo -o balcony.zip
+python3 factory.py show JOB_ID
+python3 factory.py export JOB_ID -o clock.zip
 ```
 
-The CLI refuses to overwrite an existing archive. Exit code 3 means the archive was saved with unresolved review feedback. A new invocation starts a new plan.
+The worker starts with a fresh Git workspace for each attempt. A new project's ZIP contains the resulting files. The agent must leave changes on disk. A successful exit with no changes fails the job. Standard output and error from the agent are discarded. Ask it to write a report file if you want one.
 
-## Scope and checks
+## Work on an existing repository
 
-- The studio binds to `127.0.0.1`. Use `python3 factory.py studio --port 0` to choose a free port. It keeps up to eight jobs in memory. Download your files before closing the server.
-- A brief fits 6,000 characters. Each project has 1 to 16 UTF-8 text files, up to 128 KiB each and 512 KiB combined. Binary products need source files and separate build tools. A model's context window may impose lower limits.
-- [Blood](plan.blood) checks relative paths, case collisions and review targets. The host displays source as text and never runs model output. A model review can miss defects. Inspect and test generated code before running it.
-- Run `make check` for Blood type checking, lint, 10 Blood tests and 18 Python tests. The suite uses a scripted loopback model to exercise planning, generation, correction, a second review and ZIP export. It needs no model credentials.
+Assign each repository its own queue. Point the worker at a trusted local checkout. To share instructions, give several workers the same `--instructions` path. The worker reads that file again for every attempt and includes it in the agent's prompt. The source checkout can still contain its own `AGENTS.md`.
 
-Other Bloody Solutions projects include [Bloody Linux](https://github.com/bloody-solutions/bloody-linux) and [Bloody OS](https://github.com/bloody-solutions/bloody-os).
+```sh
+python3 factory.py worker --queue os --repo "$HOME/src/bloody-os" \
+  --instructions "$HOME/.config/bloody-factory/AGENTS.md" \
+  --agent /absolute/path/to/your-agent run
+```
+
+```sh
+python3 factory.py submit --queue os 'Add a regression test for division by zero and run make check'
+```
+
+Each attempt clones the local committed HEAD at start, removes the remote and gives the agent that copy. Uncommitted edits stay in the original checkout. Update the source checkout separately when you want a newer base. The resulting ZIP contains `BASE_COMMIT` and `changes.patch`. Inspect the patch and run `git apply --check /path/to/changes.patch` against that commit before applying it. Factory never pushes or merges a result.
+
+An agent runs with the worker account's permissions. A separate checkout is **not a security sandbox**. Use trusted queues, agents and repositories. Keep the agent's own sandbox enabled. Do not pipe arbitrary public issues or untrusted requests into a privileged worker. The agent receives `BLOODY_JOB_ID`, `BLOODY_ATTEMPT` and its normal environment, excluding Git overrides and the Factory API key. Keep secrets out of prompts and shared instructions. Review all outputs before use.
+
+## Keep workers running
+
+The [systemd user service](bloody-factory@.service) restarts a failed worker. It expects a checkout at `~/.local/share/bloody-factory` and a private settings file per queue. On a fresh Linux account, run the following from the checkout.
+
+```sh
+install -d "$HOME/.local/share" "$HOME/.config/systemd/user"
+install -d -m 700 "$HOME/.config/bloody-factory"
+ln -s "$PWD" "$HOME/.local/share/bloody-factory"
+install -m 644 bloody-factory@.service "$HOME/.config/systemd/user/"
+settings="$HOME/.config/bloody-factory/code.env"
+test -e "$settings" || install -m 600 worker.env.example "$settings"
+```
+
+Skip the symlink if the checkout is already at that location. Edit [the example settings](worker.env.example) in `code.env`. Use absolute paths and configure the CLI's non-interactive authentication for the service account. For model workers, build the Blood engine first and configure model settings instead of a command.
+
+```sh
+systemctl --user daemon-reload
+systemctl --user enable --now bloody-factory@code.service
+systemctl --user status bloody-factory@code.service
+journalctl --user -u bloody-factory@code.service -f
+```
+
+To run from boot through logout, have the host administrator enable [lingering](https://www.freedesktop.org/software/systemd/man/latest/loginctl.html) for the service account with `loginctl enable-linger USERNAME`. Replace `code` in the filename and service instance to start a second queue. After changing settings, restart the instance. Use `systemctl --user disable --now bloody-factory@code.service` to retire it.
+
+## Schedule and control work
+
+| Action | Command after `python3 factory.py` |
+| --- | --- |
+| Read a brief from stdin | `submit --queue code - < brief.txt` |
+| Start in an hour | `submit --queue code --delay 3600 'Build a small CSV viewer'` |
+| Run again six hours after each success | `submit --queue os --every 21600 --key audit-01 'Run make check and write results to audit.md'` |
+| Inspect counts or recent jobs | `stats --queue code` or `jobs --queue code --limit 10` |
+| Pause new claims and let active jobs finish | `pause --queue code` |
+| Resume the queue | `resume --queue code` |
+| Stop a job and its future repeats | `cancel JOB_ID` |
+| Retry a failed job once as a new submission | `retry JOB_ID` |
+
+- A repeated `--key` with the same options returns the original job. A conflicting submission fails. Keys are scoped to a queue.
+- Use `--attempts 1` for a single try. The default is three attempts. Failed jobs retry after 5 seconds, then 10 seconds, doubling to a five-minute cap. Each attempt can incur charges. Recurrence is opt-in and stops on failure, cancellation or unresolved review.
+- A worker renews a 30-second lease. If the worker disappears, another worker can reclaim the job after expiry. Delivery is at least once. Only the current lease holder can publish a result. Keep external side effects idempotent.
+- `worker --once` handles at most one due job. `--timeout` limits each attempt to 1,800 seconds by default. SIGTERM drains the active job. Cancelling a job or hitting the timeout stops its process group. Agents should stay in the foreground.
+- Run multiple workers for parallel jobs. Keep the same backend, access policy and source checkout for every worker on one queue. SQLite and the archives live under `~/.local/state/bloody-factory` or `BLOODY_HOME` on local disk. Use the same directory for producers and consumers. Keep it private, monitor free space and back it up. Job history and archives stay on disk until you remove them.
+
+## Use local or hosted models
+
+The built-in path uses [Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30), Clang and GNU Make. Run `make` to build it. Configure a Chat Completions endpoint supporting JSON object mode. The client adds `/chat/completions` to the base URL.
+
+```sh
+BLOODY_MODEL=your-local-model python3 factory.py worker --queue local
+```
+
+The default endpoint is `http://127.0.0.1:11434/v1`. For hosted models, set `BLOODY_MODEL`, `BLOODY_BASE_URL` to the provider's HTTPS API prefix and `BLOODY_API_KEY` in the worker's private environment. Submit work to that queue as usual. The configured provider receives the brief, plan and generated files. Set provider spending limits before enabling recurring jobs.
+
+Blood validates the plan and paths. The worker generates each file, requests a review and allows one revision pass. Unresolved feedback puts the job in `review`. Export still works. A model review cannot guarantee tests pass. The model path produces up to 16 UTF-8 files of 128 KiB each, 512 KiB combined. CLI agent exports allow up to 1,000 files and 16 MiB. Both accept briefs up to 6,000 characters.
+
+## Test without a model
+
+```sh
+make check
+python3 factory.py submit --queue sample 'Build a simple garden watering planner for a balcony'
+python3 factory.py worker --queue sample --once --demo
+python3 factory.py jobs --queue sample
+```
+
+The fixed example makes no model calls. The tests use temporary Git repositories, local test agents and a scripted model endpoint. For interactive one-off projects, `python3 factory.py create 'Your brief'` and `make studio` are still available. Those runs are separate from the durable queue.

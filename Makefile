@@ -1,12 +1,15 @@
 BLOOD ?= blood
 PYTHON ?= python3
 ENGINE = build/factory-engine
-.PHONY: all studio demo check clean
+.PHONY: all worker studio demo check clean
 all: $(ENGINE)
 
 $(ENGINE): $(wildcard *.blood)
 	mkdir -p build
 	$(BLOOD) build -o $@
+
+worker: $(ENGINE)
+	$(PYTHON) -B factory.py worker $(ARGS)
 
 studio: $(ENGINE)
 	$(PYTHON) -B factory.py studio

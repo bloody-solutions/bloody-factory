@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import zipfile
@@ -143,8 +144,10 @@ def save(path, data):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Turn a brief into a reviewed project ZIP.")
+    import worker
+    parser = argparse.ArgumentParser(description="Queue work for coding agents and run persistent workers.")
     cmd = parser.add_subparsers(dest="command", required=True)
+    worker.options(cmd)
     studio = cmd.add_parser("studio", help="open a local studio server")
     studio.add_argument("--port", type=int, default=8765)
     create = cmd.add_parser("create", help="plan and generate with the configured model")
@@ -157,6 +160,8 @@ def main():
         sub.add_argument("-o", "--output", type=Path, default=Path("bloody-factory.zip"))
 
     args = parser.parse_args()
+    if hasattr(args, "handler"):
+        return args.handler(args)
     offline = args.command == "demo"
     model = os.getenv("BLOODY_MODEL", "").strip()
     base = os.getenv("BLOODY_BASE_URL", DEFAULT_BASE)
@@ -208,5 +213,5 @@ if __name__ == "__main__":
         sys.exit(main())
     except (KeyboardInterrupt, EOFError):
         sys.exit("Cancelled.")
-    except (ValueError, ProviderError, OSError) as exc:
+    except (ValueError, ProviderError, OSError, sqlite3.Error) as exc:
         sys.exit(str(exc))
