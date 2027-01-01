@@ -1,0 +1,20 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  blood:
+    uses: bloody-solutions/.github/.github/workflows/blood.yml@357cd0dec71b4e43fe01235b5e11a9a78c92e656
+    with:
+      packages: libsqlite3-dev zip unzip
+      parallel: true
