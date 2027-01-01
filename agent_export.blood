@@ -1,0 +1,79 @@
+namespace bloody_factory
+
+priv fn agent_path(name: str, fresh: bool) -> bool {
+    if name.is_empty() || name.len() > 4095 || name.ends_with("/") { return false }
+    let parts = name.split("/")
+    for i in 0..parts.len() {
+        let part = parts[i]
+        if part.is_empty() || part.ends_with(".") || part.ends_with(" ") || part.len() > 255 {
+            return false
+        }
+        let lower = std.text.ascii_lower_str(part)
+        if lower == ".git" || lower.starts_with(".env") { return false }
+        let hidden = part.starts_with(".")
+        if fresh && hidden && (i + 1 != parts.len() ||
+            (part != ".gitignore" && part != ".gitattributes" && part != ".editorconfig")) {
+            return false
+        }
+        for c in part.chars() {
+            if c < 32 || c >= 127 || c == '\\' || c == ':' || c == '<' || c == '>' ||
+                c == '"' || c == '|' || c == '?' || c == '*' { return false }
+        }
+        let stem = lower.split(".")[0].trim()
+        if stem == "con" || stem == "prn" || stem == "nul" || stem == "aux" { return false }
+        if stem.len() == 4 && (stem.starts_with("lpt") || stem.starts_with("com")) &&
+            std.text.is_ascii_digit(stem.byte(3)) { return false }
+    }
+    true
+}
+
+priv fn agent_names(work: str, base: str) -> Vec<str>
+    needs { std.sys.Process, std.sys.Env } fails { Invalid, std.sys.IoError } {
+    let names = agent_git_text(work, ["ls-files", "-z", "--others", "--exclude-standard"])?
+    if base.is_empty() {
+        names.push(agent_git_text(work, ["ls-files", "-z", "--cached"])?)
+    } else {
+        names.push(agent_git_text(work, ["diff", "--no-ext-diff", "--no-textconv",
+            "--no-renames", "--name-only", "-z", base.clone(), "--"])?)
+    }
+    if names.len() > 1048576 { fail Invalid { message: "The filename list exceeds 1 MiB." } }
+    let paths: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for path in names.split("\0") {
+        if path.is_empty() || paths.contains(path) { continue }
+        if !agent_path(path, base.is_empty()) || !seen.insert(std.text.ascii_lower_str(path)) {
+            fail Invalid { message: "Unsafe or conflicting filename in the agent's output." }
+        }
+        if paths.len() >= 1000 { fail Invalid { message: "The agent exceeded 1,000 files." } }
+        paths.push(path.clone())
+    }
+    if paths.is_empty() { fail Invalid { message: "The agent left no project changes." } }
+    paths.sort()
+    move paths
+}
+
+priv fn agent_collect(work: str, base: str) -> Product
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let files: Vec<OutputFile> = []
+    let remaining: u64 = 16777216
+    for name in agent_names(work, base)? {
+        let .Some(info) = agent_file(work, name, !base.is_empty())? else { continue }
+        if info.len > remaining { fail Invalid { message: "Agent output exceeds 16 MiB." } }
+        remaining -= info.len
+        if base.is_empty() {
+            let path = std.path.join(work, name)
+            let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, info.len)?
+            files.push(OutputFile { name: name.clone(), data: std.bytes.Bytes.into_vec(move bytes),
+                executable: (info.mode & 73) != 0 })
+        }
+    }
+    if !base.is_empty() {
+        let _ = agent_git(work, ["add", "-A", "--", "."])?
+        let patch = agent_git(work, ["diff", "--cached", "--binary", "--full-index",
+            "--no-renames", "--no-ext-diff", "--no-textconv", base.clone(), "--"])?
+        if patch.is_empty() { fail Invalid { message: "The agent left no project changes." } }
+        files.push(OutputFile { name: "BASE_COMMIT", data: std.bytes.of_str("$base\n") })
+        files.push(OutputFile { name: "changes.patch", data: move patch })
+    }
+    Product { files: move files, feedback: "Agent finished. Inspect the changes before use." }
+}

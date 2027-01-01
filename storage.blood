@@ -1,0 +1,46 @@
+namespace bloody_factory
+
+// Link an already synced sibling into place so exports cannot clobber files.
+priv fn save_new(path: str, data: [u8]) needs { std.sys.Fs } fails { Invalid } {
+    try {
+        let (temp, fd) = std.sys.AtomicFile.create(path, 0o600)?.into_parts()
+        defer std.sys.Fs.close_quiet(move fd)
+        let saved = try {
+            std.sys.Fs.write_all(fd, data)?
+            std.sys.Fs.sync(fd, .Stable)?
+            std.sys.Fs.link_os(temp, std.path.OsPath.from_str(path))?
+        }
+        std.sys.Fs.remove_os(temp)?
+        saved?
+    } catch {
+        std.sys.IoError { .. } => fail Invalid { message: "Cannot create output. Use a new path in a writable directory." }
+    }
+}
+
+priv fn text_file(path: str, size: u64) -> str needs { std.sys.Fs } fails { Invalid } {
+    let buf = std.sys.Fs.read_regular_bounded_nofollow(path, size) ??
+        fail Invalid { message: "Cannot read file within size limit." }
+    buf.to_str() ?? fail Invalid { message: "Expected UTF-8 text." }
+}
+
+@derive(std.Json)
+priv struct ArchiveRecord { artifact: Option<str>, state: str }
+
+priv fn export_zip(root: str, row: str, dest: str) needs { std.sys.Fs } fails { Invalid } {
+    let entry = std.json.decode<ArchiveRecord>(row) ?? fail Invalid { message: "Invalid job record." }
+    let path = entry.artifact ?? ""
+    if (entry.state != "done" && entry.state != "review") || !path.ends_with(".zip") || path.contains("/") {
+        fail Invalid { message: "This job has no archive." }
+    }
+    let data = std.sys.Fs.read_regular_bounded_nofollow("$root/artifacts/$path", 30 * 1024 * 1024) ??
+        fail Invalid { message: "Cannot read the archive." }
+    save_new(dest, data.view_of())?
+}
+
+test "export refuses to overwrite an existing destination" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("file.zip", "original")?
+        assert (try save_new("file.zip", "new")).is_err()
+        assert std.sys.Fs.read_text("file.zip")? == "original"
+    }
+}

@@ -1,0 +1,81 @@
+namespace bloody_factory
+
+priv fn agent_env(git: bool) -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = []
+    for item in std.sys.Env.vars_bytes() {
+        let key = item.key.to_str() ?? ""
+        if key.is_empty() || key.starts_with("GIT_") || key == "BLOODY_API_KEY" ||
+            key == "PWD" || key == "OLDPWD" { continue }
+        let value = try item.value.to_str()
+        if value is .Ok(v) { env.push("$key=$v") }
+    }
+    if git {
+        env.push("GIT_CONFIG_GLOBAL=/dev/null")
+        env.push("GIT_CONFIG_NOSYSTEM=1")
+        env.push("GIT_ALLOW_PROTOCOL=file")
+        env.push("GIT_TERMINAL_PROMPT=0")
+    }
+    move env
+}
+
+priv fn agent_git(work: str, args: Vec<str>) -> Vec<u8>
+    needs { std.sys.Process, std.sys.Env } fails { Invalid, std.sys.IoError } {
+    let cmd = std.sys.command("git")
+    cmd.args = ["-c", "core.hooksPath=/dev/null"]
+    for arg in args { cmd.args.push(arg.clone()) }
+    cmd.cwd = work.clone()
+    cmd.env = .Some(agent_env(true))
+    let out = std.sys.run_bytes(cmd, 16777216)?
+    if out.truncated { fail Invalid { message: "Git output exceeds 16 MiB." } }
+    if out.status != (std.sys.Exit.Code { code: 0 }) {
+        fail Invalid { message: "Git couldn't prepare or collect the local workspace." }
+    }
+    move out.stdout
+}
+
+priv fn agent_git_text(work: str, args: Vec<str>) -> str
+    needs { std.sys.Process, std.sys.Env } fails { Invalid, std.sys.IoError } {
+    let data = agent_git(work, args)?
+    try { std.text.from_utf8(data)? } catch {
+        std.Malformed { .. } => fail Invalid { message: "Only UTF-8 filenames are supported." }
+    }
+}
+
+priv fn agent_checkout(work: str, repo: str) -> str
+    needs { std.sys.Process, std.sys.Env } fails { Invalid, std.sys.IoError } {
+    if repo.is_empty() {
+        let _ = agent_git(work, ["init", "-q"])?
+        return ""
+    }
+    if !repo.starts_with("/") { fail Invalid { message: "Select a local absolute Git path." } }
+    let _ = agent_git(work, ["clone", "--no-local", "--depth=1", "--no-tags",
+        "--single-branch", "--", repo.clone(), "."])?
+    let _ = agent_git(work, ["remote", "remove", "origin"])?
+    agent_git_text(work, ["rev-parse", "--verify", "HEAD"])?.trim()
+}
+
+// Inspect every parent because O_NOFOLLOW only checks the final component.
+priv fn agent_file(work: str, name: str, allow_delete: bool) -> Option<std.sys.Stat>
+    needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let path = work.clone()
+    let parts = name.split("/")
+    for i in 0..parts.len() {
+        path = std.path.join(path, parts[i])
+        let info = try {
+            std.sys.Fs.lstat(path)?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if allow_delete && kind == .NotFound { return .None }
+                fail std.sys.io(kind, path)
+            }
+        }
+        if i + 1 == parts.len() {
+            if info.kind != .File || info.nlink != 1 {
+                fail Invalid { message: "Only regular files with one link can be exported." }
+            }
+            return .Some(info)
+        }
+        if info.kind != .Dir { fail Invalid { message: "Unsafe parent directory." } }
+    }
+    fail Invalid { message: "Empty filename." }
+}

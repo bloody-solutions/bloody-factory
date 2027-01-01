@@ -91,36 +91,3 @@ priv fn validate(plan: Plan) fails { Invalid } {
         }
     }
 }
-
-priv fn in_plan(plan: Plan, path: str) -> bool {
-    for file in plan.files {
-        if file.path == path { return true }
-    }
-    false
-}
-
-priv fn check_review(plan: Plan, review: Review) fails { Invalid } {
-    validate(plan)?
-    if review.feedback.len() > 4096 || !display_text(review.feedback, true) {
-        fail Invalid { message: "Use plain feedback of at most 4096 bytes." }
-    }
-    match review.verdict {
-        "pass" => {
-            if !review.paths.is_empty() {
-                fail Invalid { message: "A passing review must have an empty paths list." }
-            }
-        }
-        "revise" => {
-            if review.paths.is_empty() || review.paths.len() > plan.files.len() || review.feedback.trim().is_empty() {
-                fail Invalid { message: "A revision needs specific feedback and a list of affected files." }
-            }
-            let seen: Set<str> = Set.new()
-            for path in review.paths {
-                if !in_plan(plan, path) || !seen.insert(path.clone()) {
-                    fail Invalid { message: "Name each affected file once, exactly as it appears in the plan." }
-                }
-            }
-        }
-        _ => fail Invalid { message: "Choose pass or revise as the verdict." }
-    }
-}

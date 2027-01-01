@@ -1,0 +1,59 @@
+namespace bloody_factory
+
+priv fn db_check_queue(q: str) fails { Invalid } {
+    if q.is_empty() || q.len() > 64 { fail Invalid { message: "Queue names need 1 to 64 characters." } }
+    for i in 0..q.len() {
+        let c = q.byte(i)
+        if std.text.is_ascii_alnum(c) || c == '_' { continue }
+        if i > 0 && (c == '.' || c == '-') { continue }
+        fail Invalid { message: "Invalid queue name." }
+    }
+}
+
+priv fn db_number(value: str, low: u64, high: u64) -> str fails { Invalid } {
+    let n = std.num.parse_u64(value) ?? std.u64.MAX
+    if n < low || n > high { fail Invalid { message: "Choose an integer from $low through $high." } }
+    "$n"
+}
+
+priv const SUBMIT_EXISTING: str = r#"SELECT CASE
+    WHEN brief=?3 AND kind=?4 AND attempts=?5 AND delay=?6 AND every=?7 THEN id
+    ELSE 'conflict' END FROM jobs WHERE queue=?1 AND key=?2"#
+
+priv const SUBMIT_NEW: str = r#"INSERT INTO jobs
+    (queue,key,brief,kind,attempts,delay,every,id,series,created_at,updated_at,available_at)
+    VALUES (?1,NULLIF(?2,''),?3,?4,?5,?6,?7,?8,?8,?9,?9,?9+?6)"#
+
+priv fn db_submit(db: u64, now: str, q: str, p: Map<str, str>) -> str needs { StoreSys } fails { Invalid } {
+    let brief = p.get("brief") ?? ""
+    let kind = p.get("kind") ?? "auto"
+    let key = p.get("key") ?? ""
+    let count = 0u64
+    for _c in brief.chars() { count += 1 }
+    if brief.trim().is_empty() || count > 6000 {
+        fail Invalid { message: "Write a brief of 1 to 6000 characters." }
+    }
+    if !valid_label(kind, 80) { fail Invalid { message: "Use a short project kind." } }
+    if p.contains("key") && !valid_label(key, 200) { fail Invalid { message: "Use a short nonempty key." } }
+    let args: Vec<str> = [
+        q.clone(), key.clone(), brief.clone(), kind.clone(),
+        db_number(p.get("attempts") ?? "3", 1, 100)?,
+        db_number(p.get("delay") ?? "0", 0, 31536000)?,
+        db_number(p.get("every") ?? "0", 0, 31536000)?,
+    ]
+    if !key.is_empty() {
+        let prior = db_sql(db, SUBMIT_EXISTING, args)?
+        if prior == "conflict" { fail Invalid { message: "That key belongs to a different request." } }
+        if !prior.is_empty() { return db_receipt(db, prior)? }
+    }
+    let id = db_sql(db, "SELECT lower(hex(randomblob(16)))", [])?
+    args.push(id.clone())
+    args.push(now.clone())
+    let _ = db_sql(db, SUBMIT_NEW, args)?
+    db_receipt(db, id)?
+}
+
+priv fn db_receipt(db: u64, id: str) -> str needs { StoreSys } fails { Invalid } {
+    db_sql(db, r#"SELECT json_object('id',id,'queue',queue,'state',state,
+        'series',series,'available_at',available_at) FROM jobs WHERE id=?1"#, [id.clone()])?
+}

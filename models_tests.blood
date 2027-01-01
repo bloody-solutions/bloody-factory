@@ -1,0 +1,61 @@
+namespace bloody_factory
+
+test "allow remote HTTPS or local HTTP only" {
+    assert model_endpoint("http://[::1]:11434/v1")? == "http://[::1]:11434/v1/chat/completions"
+    assert model_endpoint("http://localhost")? == "http://localhost/chat/completions"
+    assert model_endpoint("https://example.test/api/v1/")? == "https://example.test/api/v1/chat/completions"
+    for base in ["http://localhost.bad", "http://example.test", "http://127.0.0.1@evil", "http://",
+                 "https://", "file:///tmp", "http://localhost:90000", "http://localhost:\n", "https://host?key",
+                 "http://127.0.0.1:0", "http://localhost:", "https://key@host", "http://localhost#abc"] {
+        assert (try model_endpoint(base)).is_err()
+    }
+}
+
+test "keep the user content out of the system prompt and curl arguments" {
+    let req = Request { brief: "hello\nworld", kind: "app", plan: .None, target: .None, feedback: .None }
+    let files: Map<str, str> = Map.new()
+    files.insert("hello.txt", "a\n\"b\"")
+    let body = chat_payload("example", "plan", req, files)?
+    let call = std.json.decode<ChatCall>(body)?
+    assert !call.messages[0].content.contains(req.brief)
+    let user = call.messages[1].content
+    let doc = std.json.Cursor.new(user)
+    assert doc.field("brief")?.as_str()? == "hello\nworld"
+    assert doc.field("files")?.field("hello.txt")?.as_str()? == "a\n\"b\""
+    let config = curl_config("test", body)
+    assert config.lines().len() == 2
+    assert config.starts_with("header = \"Authorization: Bearer test\"\n")
+    assert !curl_config("", body).contains("Authorization")
+}
+
+test "reject redirects and incomplete model replies" {
+    assert model_http("ok\n201")? == "ok"
+    for raw in ["", "bad", "secret\n307", "secret\n403", "secret\n500"] {
+        assert (try model_http(raw)).is_err()
+    }
+    for raw in [r#"{"choices":[]}"#, r#"{"choices":[{"finish_reason":"length","message":{"content":"hi"}}]}"#,
+                "malformed"] {
+        assert (try chat_reply(raw)).is_err()
+    }
+    assert chat_reply(r#"{"choices":[{"message":{"content":"```json\n{}\n```"}}]}"#)? == "{}"
+}
+
+test "reject bad file bodies and replace a single target" {
+    let files: Map<str, str> = Map.new()
+    for raw in ["{}", r#"{"path":"extra","content":"bad"}"#, r#"{"content":" "}"#,
+                r#"{"content":"a\u0000b"}"#, r#"{"content":"a","content":"b"}"#] {
+        assert (try store_content(mut files, "a", raw)).is_err()
+    }
+    store_content(mut files, "file.txt", r#"{"content":"old"}"#)?
+    store_content(mut files, "file.txt", r#"{"content":"new"}"#)?
+    assert files.len() == 1
+    assert files.get("file.txt")? == "new"
+}
+
+test "offline project contains a Blood package with an executable and a test" {
+    let app = model_demo()
+    assert app.files.len() == 3
+    let code = std.text.from_utf8(app.files[1].data)?
+    assert code.contains("pub fn main()")
+    assert code.contains("test \"add two numbers\"")
+}

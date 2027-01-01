@@ -1,0 +1,77 @@
+namespace bloody_factory
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct FileReply { content: str }
+
+priv fn model_plan(brief: str, kind: str) -> str needs { std.sys.Env, std.sys.Process } fails { Invalid } {
+    let req = Request { brief: brief.clone(), kind: kind.clone(), plan: .None, target: .None, feedback: .None }
+    let body = ask_model("plan", req, Map.new())?
+    let plan = std.json.decode<Plan>(body) ?? { fail Invalid { message: "Invalid plan received." } }
+    validate(plan)?
+    std.json.encode(plan)
+}
+
+priv fn store_content(mut files: Map<str, str>, path: str, body: str) fails { Invalid } {
+    let doc = std.json.decode<FileReply>(body) ?? { fail Invalid { message: "Expected file content for $path." } }
+    if doc.content.len() > 131072 || doc.content.trim().is_empty() || doc.content.contains(std.text.from_scalar(0)) {
+        fail Invalid { message: "Expected non-empty text up to 128 KiB for $path." }
+    }
+    let size = doc.content.len()
+    for name in files.keys_view() {
+        if name != path { size += (files.get(name) ?? "").len() }
+    }
+    if size > 524288 { fail Invalid { message: "Project exceeds the 512 KiB limit." } }
+    files.insert(path.clone(), doc.content)
+}
+
+priv fn model_assess(req: Request, files: Map<str, str>, plan: Plan) -> Review
+    needs { std.sys.Env, std.sys.Process } fails { Invalid } {
+    let body = ask_model("review", req, files)?
+    let assessment = std.json.decode<Review>(body) ?? { fail Invalid { message: "Invalid review received." } }
+    check_review(plan, assessment)?
+    assessment
+}
+
+priv fn model_from_plan(brief: str, kind: str, plan: Plan) -> Product
+    needs { std.sys.Env, std.sys.Process } fails { Invalid } {
+    validate(plan)?
+    let req = Request {
+        brief: brief.clone(), kind: kind.clone(), plan: .Some(plan.clone()), target: .None, feedback: .None
+    }
+    let files: Map<str, str> = Map.new()
+    for spec in plan.files {
+        req.target = .Some(spec.path.clone())
+        let body = ask_model("make", req, files)?
+        store_content(mut files, spec.path, body)?
+    }
+    req.target = .None
+    let assessment = model_assess(req, files, plan)?
+    if assessment.verdict == "revise" {
+        req.feedback = .Some(assessment.feedback.clone())
+        for path in assessment.paths {
+            req.target = .Some(path.clone())
+            let body = ask_model("revise", req, files)?
+            store_content(mut files, path, body)?
+        }
+        req.target = .None
+        req.feedback = .None
+        assessment = model_assess(req, files, plan)?
+    }
+    let output: Vec<OutputFile> = []
+    for spec in plan.files {
+        let text = files.get(spec.path) ?? { fail Invalid { message: "Missing generated file." } }
+        output.push(OutputFile { name: spec.path.clone(), data: std.bytes.of_str(text) })
+    }
+    let feedback = assessment.feedback.clone()
+    if !assessment.paths.is_empty() { feedback.push("\n${std.text.join(assessment.paths, ", ")}") }
+    Product { files: output, feedback, review: assessment.verdict != "pass" }
+}
+
+priv fn model_product(brief: str, kind: str, demo: bool) -> Product
+    needs { std.sys.Env, std.sys.Process } fails { Invalid } {
+    if demo { return model_demo() }
+    let body = model_plan(brief, kind)?
+    let plan = std.json.decode<Plan>(body) ?? { fail Invalid { message: "Unable to decode plan." } }
+    model_from_plan(brief, kind, plan)?
+}

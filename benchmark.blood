@@ -1,0 +1,98 @@
+namespace bloody_factory
+
+priv fn bench_names() -> Vec<str> {
+    let names: Vec<str> = []
+    for i in 0..32 { names.push("fixture-$i.dat") }
+    move names
+}
+
+// The timed command reads the same inputs and creates a new, uncompressed archive.
+priv fn benchmark_write() -> str needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let files: Vec<OutputFile> = []
+    for name in bench_names() {
+        let data = std.sys.Fs.read_regular_bounded_nofollow(name, 32768)?
+        if data.len() != 32768 { fail Invalid { message: "Invalid benchmark fixture." } }
+        files.push(OutputFile { name: name.clone(), data: std.bytes.Bytes.into_vec(move data) })
+    }
+    let bytes = pack_zip(files)?
+    let fd = std.sys.Fs.open("factory.zip", .CreateNew)?
+    let result = try std.sys.Fs.write_all(fd, bytes.view_of())
+    std.sys.Fs.close(move fd)?
+    result?
+    ""
+}
+
+priv fn bench_inputs(root: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let all = std.bytes.Bytes.new()
+    let index: u64 = 0
+    for name in bench_names() {
+        let data = std.bytes.Bytes.with_capacity(32768)
+        for i in 0..32768 { data.push_byte(((i + index) % 256).to_u8()) }
+        all.push_bytes(data.view_of())
+        std.sys.Fs.write(std.path.join(root, name), std.bytes.Bytes.into_vec(move data))?
+        index += 1
+    }
+    std.bytes.Bytes.into_vec(move all)
+}
+
+priv fn bench_run(cmd: std.sys.Command) -> Vec<u8>
+    needs { std.sys.Process } fails { Invalid, std.sys.IoError } {
+    let out = std.sys.run_bytes(cmd, 1048576)?
+    if out.truncated || out.status != (std.sys.Exit.Code { code: 0 }) {
+        fail Invalid { message: "Benchmark command failed. Check Info-ZIP zip and unzip." }
+    }
+    move out.stdout
+}
+
+priv fn benchmark() -> str
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { Invalid, std.sys.IoError } {
+    let temp = std.r#test.TempDir.with_prefix("factory-bench-")?
+    let root = temp.path()
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let expected = bench_inputs(root)?
+    let ours = std.sys.command(std.sys.Process.self_path()?)
+    ours.args = ["benchmark-write"]
+    ours.cwd = root.clone()
+    let zip = std.sys.command("zip")
+    zip.args = ["-q", "-0", "-X", "info.zip"]
+    for file in bench_names() { zip.args.push(file.clone()) }
+    zip.cwd = root.clone()
+    let settings: Vec<str> = ["PATH=/usr/bin:/bin", "LC_ALL=C"]
+    ours.env = .Some(settings.clone())
+    zip.env = .Some(settings.clone())
+    let commands = [ours, zip]
+    let results: Vec<Vec<u64>> = [[], []]
+    let sizes: Vec<u64> = [0, 0]
+    for pair in 0..21 {
+        for turn in 0..2 {
+            let which = (pair + turn) % 2
+            let timer = std.time.Timer.start()
+            let _ = bench_run(commands[which])?
+            let elapsed = timer.elapsed_ns()
+            if pair > 0 { results[which].push(elapsed) }
+            let name = if which == 0 { "factory.zip" } else { "info.zip" }
+            let path = std.path.join(root, name)
+            sizes[which] = std.sys.Fs.lstat(path)?.len
+            let check = std.sys.command("unzip")
+            check.env = .Some(settings.clone())
+            check.args = ["-tqq", path.clone()]
+            let _ = bench_run(check)?
+            check.args = ["-Z1", path.clone()]
+            let listing = std.text.join(bench_names(), "\n")
+            if bench_run(check)? != std.bytes.of_str("$listing\n") {
+                fail Invalid { message: "ZIP manifest mismatch." }
+            }
+            check.args = ["-p", path.clone()]
+            if bench_run(check)? != expected { fail Invalid { message: "ZIP content mismatch." } }
+            std.sys.Fs.remove(path)?
+        }
+    }
+    let report = "writer,median_ns,min_ns,max_ns,zip_bytes\n"
+    for i in 0..2 {
+        results[i].sort()
+        let med = (results[i][9] + results[i][10]) / 2
+        let writer = if i == 0 { "factory" } else { "infozip" }
+        report.push("$writer,$med,${results[i][0]},${results[i][19]},${sizes[i]}\n")
+    }
+    move report
+}

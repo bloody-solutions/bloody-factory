@@ -1,0 +1,39 @@
+namespace bloody_factory
+
+priv fn interactive(opts: Options) -> Product
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Process } fails { Invalid, std.sys.IoError } {
+    let brief = opts.params.get("brief") ?? ""
+    let kind = opts.params.get("kind") ?? "auto"
+    let plan = model_plan(brief, kind)?
+    let parsed = std.json.decode<Plan>(plan) ?? fail Invalid { message: "Invalid model plan." }
+    std.sys.Stdio.write_out("${parsed.title}\n")?
+    for item in parsed.files {
+        std.sys.Stdio.write_out("  ${item.path}  ${item.purpose}\n")?
+    }
+    std.sys.Stdio.write_out("Generate and review the files? [y/N] ")?
+    let data = std.bytes.Bytes.new()
+    let _ = std.sys.Stdio.read_in(mut data)?
+    let answer = std.text.ascii_lower_str((data.to_str() ?? "").trim())
+    if answer != "y" && answer != "yes" { return Product { files: [] } }
+    model_from_plan(brief, kind, parsed)?
+}
+
+priv fn create(opts: Options) -> u8
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { Invalid, std.sys.IoError } {
+    let brief = opts.params.get("brief") ?? ""
+    let kind = opts.params.get("kind") ?? "auto"
+    if opts.params.contains("plan-only") {
+        std.sys.Stdio.write_out("${model_plan(brief, kind)?}\n")?
+        return 0
+    }
+    let path = opts.params.get("output") ?? "bloody-factory.zip"
+    if std.sys.Fs.exists(path)? { fail Invalid { message: "Choose an unused output path." } }
+    let product = if opts.op == "demo" { model_demo() } else if opts.params.contains("yes") {
+        model_product(brief, kind, false)?
+    } else { interactive(opts)? }
+    if product.files.is_empty() { return 0 }
+    let zip = pack_zip(product.files)?
+    save_new(path, zip.view_of())?
+    std.sys.Stdio.write_out("Saved $path\n${product.feedback}\n")?
+    if product.review { 3 } else { 0 }
+}

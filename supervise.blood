@@ -1,0 +1,76 @@
+namespace bloody_factory
+
+priv fn attempt_environment(job: Ticket, hide_key: bool) -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = ["BLOODY_JOB_ID=${job.id}", "BLOODY_ATTEMPT=${job.attempt}"]
+    for entry in std.sys.Env.vars_bytes() {
+        let k = entry.key.to_str() ?? ""
+        if k.is_empty() || k == "BLOODY_JOB_ID" || k == "BLOODY_ATTEMPT" || k == "BLOODY_HOME" ||
+           k == "BLOODY_REPO" || k == "BLOODY_INSTRUCTIONS" || k == "BLOODY_AGENT" ||
+           (hide_key && k == "BLOODY_API_KEY") { continue }
+        if (try entry.value.to_str()) is .Ok(v) { env.push("$k=$v") }
+    }
+    move env
+}
+
+priv fn watch_attempt(root: str, work: str, runner: Runner, job: Ticket, budget: u64,
+    lease: Map<str, str>) -> Report
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, StoreSys }
+    fails { Invalid, std.sys.IoError } {
+    let data = TaskInput { job: Ticket { id: job.id.clone(), token: "", brief: job.brief.clone(),
+        kind: job.kind.clone(), attempt: job.attempt }, config: runner.clone() }
+    std.sys.write_text("$work/input.json", std.json.encode(data))?
+    let cmd = std.sys.command(std.sys.Process.self_path()?)
+    cmd.cwd = work.clone()
+    cmd.args = ["__attempt"]
+    cmd.env = .Some(attempt_environment(job, runner.demo || !runner.argv.is_empty()))
+    let process = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true
+    })?
+    defer std.sys.IoChild.abort(move process)
+    let timer = std.time.Timer.start()
+    while true {
+        let used = timer.elapsed_ns()
+        if used >= budget { return failed("Job timed out.") }
+        if process.wait_within(std.num.min(budget - used, 1000000000u64))? is .Some(exit) {
+            if exit != (std.sys.Exit.Code { code: 0 }) { return failed("Worker subprocess failed.") }
+            break
+        }
+        if store_action(root, "heartbeat", lease)? != "true" { return failed("Lease lost.") }
+    }
+    std.json.decode<Report>(text_file("$work/report.json", 65536)?) ?? failed("Invalid worker report.")
+}
+
+priv fn run_claim(root: str, runner: Runner, job: Ticket, budget: u64) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, StoreSys }
+    fails { Invalid } {
+    let lease: Map<str, str> = Map.new()
+    lease.insert("id", job.id.clone())
+    lease.insert("token", job.token.clone())
+    lease.insert("progress", if runner.argv.is_empty() { "Generating files" } else { "Running agent" })
+    let key = "${job.id}-${job.attempt}"
+    let work = "$root/attempt-$key"
+    let path = "$root/artifacts/$key.zip"
+    let report = try {
+        std.sys.Fs.create_dir(work)?
+        defer std.sys.Fs.remove_tree(work) ?? ()
+        let result = watch_attempt(root, work, runner, job, budget, lease)?
+        if result.state == "done" || result.state == "review" {
+            let buf = std.sys.Fs.read_regular_bounded_nofollow("$work/output.zip", 31457280)?
+            std.sys.Fs.write_durable(path, buf.view_of(), .Stable)?
+            lease.insert("artifact", "$key.zip")
+        }
+        move result
+    } catch {
+        Invalid { message } => failed(message)
+        std.sys.IoError { .. } => failed("Could not run attempt or save output.")
+    }
+    lease.insert("state", report.state.clone())
+    lease.insert("error", report.error.clone())
+    lease.insert("feedback", report.feedback.clone())
+    if store_action(root, "finish", lease)? != "true" && lease.contains("artifact") {
+        std.sys.Fs.remove(path) ?? ()
+    }
+    let row = store_action(root, "show", lease)?
+    let record = std.json.decode<ArchiveRecord>(row) ?? fail Invalid { message: "Invalid state." }
+    record.state.clone()
+}

@@ -1,0 +1,59 @@
+namespace bloody_factory
+
+priv struct ModelConfig { url: str, model: str, key: str }
+
+priv fn valid_port(port: str) -> bool {
+    if port.is_empty() || port.len() > 5 { return false }
+    for i in 0..port.len() {
+        if !std.text.is_ascii_digit(port.byte(i)) { return false }
+    }
+    let n = std.num.parse_u64(port) ?? 0
+    n > 0 && n <= 65535
+}
+
+priv fn valid_authority(authority: str, local: bool) -> bool {
+    if authority == "[::1]" { return true }
+    if authority.starts_with("[::1]:") { return valid_port(authority[6..authority.len()]) }
+    let parts = authority.split(":")
+    if parts.len() > 2 || parts[0].is_empty() { return false }
+    if parts.len() == 2 && !valid_port(parts[1]) { return false }
+    let host = parts[0]
+    for i in 0..host.len() {
+        let c = host.byte(i)
+        if !(std.text.is_ascii_alnum(c) || c == '-' || c == '.') { return false }
+    }
+    !local || host == "127.0.0.1" || host == "localhost"
+}
+
+priv fn model_endpoint(base: str) -> str fails { Invalid } {
+    let bad = Invalid { message: "Use an HTTPS API base or an HTTP loopback address without credentials or a query." }
+    let local = base.starts_with("http://")
+    if !local && !base.starts_with("https://") { fail bad }
+    for i in 0..base.len() {
+        let c = base.byte(i)
+        if c < 33 || c > 126 || c == '@' || c == '?' || c == '#' || c == '\\' { fail bad }
+    }
+    let start: u64 = if local { 7 } else { 8 }
+    let tail = base[start..base.len()].clone()
+    let authority = tail.split("/")[0]
+    if !valid_authority(authority, local) { fail bad }
+    if base.ends_with("/") { return "${base}chat/completions" }
+    "$base/chat/completions"
+}
+
+priv fn model_config() -> ModelConfig needs { std.sys.Env } fails { Invalid } {
+    let model = (std.sys.Env.var("BLOODY_MODEL") ?? "").trim()
+    if !valid_label(model, 512) { fail Invalid { message: "Configure BLOODY_MODEL before using a model worker." } }
+    let base = std.sys.Env.var("BLOODY_BASE_URL") ?? "http://127.0.0.1:11434/v1"
+    let key = std.sys.Env.var("BLOODY_API_KEY") ?? ""
+    for i in 0..key.len() {
+        if key.byte(i) < 33 || key.byte(i) > 126 {
+            fail Invalid { message: "Check your API key for spaces or invalid characters." }
+        }
+    }
+    ModelConfig { url: model_endpoint(base)?, model, key }
+}
+
+priv fn model_ready() needs { std.sys.Env } fails { Invalid } {
+    let _ = model_config()?
+}

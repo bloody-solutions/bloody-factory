@@ -1,0 +1,79 @@
+namespace bloody_factory
+
+priv fn agent_test_job() -> Ticket {
+    Ticket { id: "sample", token: "hidden", brief: "Tea & coffee | two", kind: "app", attempt: 1 }
+}
+
+test "limit hidden and unsafe paths for new projects" {
+    for name in ["file", "src/style.css", "nested/.gitignore", ".gitattributes", "a b.txt"] {
+        assert agent_path(name, true)
+    }
+    for name in ["NUL", ".env", "./a", "../a", "a/", "Folder/.Git/config", "a/.env.local",
+                 "/volume/file", "file\\dir", "folder//file", "name\nother", "x:drive"] {
+        assert !agent_path(name, true)
+        assert !agent_path(name, false)
+    }
+    assert !agent_path(".ssh/id", true)
+    assert agent_path(".github/CONTRIBUTING.md", false)
+}
+
+test "trusted process reads the brief with shared guidance but no lease token" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("agent-")?
+        let dir = std.path.join(temp.path(), "project")
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let result = agent_in(dir, ["tee", "message.txt"], "", "Use UTC.", agent_test_job())?
+        assert result.files.len() == 1
+        assert result.files[0].name == "message.txt"
+        let text = std.text.from_utf8(result.files[0].data)?
+        assert text.contains("Use UTC.")
+        assert text.contains("Tea & coffee | two")
+        assert !text.contains("hidden")
+    }
+}
+
+test "reject soft links and agent failures" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("agent-")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        std.sys.Fs.symlink("target", std.path.join(root, "pointer"))?
+        let file: Option<Option<std.sys.Stat>> = try agent_file(root, "pointer", false)
+        assert file.is_none()
+        let child: Option<Option<std.sys.Stat>> = try agent_file(root, "pointer/x", true)
+        assert child.is_none()
+        let product: Option<Product> = try agent_in(std.path.join(root, "bad"),
+            ["false"], "", "", agent_test_job())
+        assert product.is_none()
+    }
+}
+
+test "repository builds leave the source checkout untouched and export a usable patch" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("agent-")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let repo = std.path.join(root, "repo")
+        std.sys.Fs.create_dir(repo)?
+        let _ = agent_checkout(repo, "")?
+        let source = std.path.join(repo, "notes")
+        std.sys.write_text(source, "original\n")?
+        let _ = agent_git(repo, ["add", "notes"])?
+        let _ = agent_git(repo, ["-c", "user.name=Test", "-c", "user.email=test@example.test",
+            "commit", "-qm", "Initial"])?
+        let base = agent_git_text(repo, ["rev-parse", "HEAD"])?
+        std.sys.write_text(source, "private work\n")?
+        let result = agent_in(std.path.join(root, "build"), ["tee", "notes", "extra"],
+            repo, "", agent_test_job())?
+        assert result.files.len() == 2
+        assert result.files[0].name == "BASE_COMMIT"
+        assert std.text.from_utf8(result.files[0].data)? == base
+        assert result.files[1].name == "changes.patch"
+        assert std.sys.Fs.read_text(source)? == "private work\n"
+        assert !std.sys.Fs.exists(std.path.join(repo, "extra"))?
+        std.sys.write_text(source, "original\n")?
+        let patch = std.path.join(root, "out.patch")
+        std.sys.Fs.write(patch, result.files[1].data)?
+        let _ = agent_git(repo, ["apply", "--binary", "--check", patch.clone()])?
+    }
+}

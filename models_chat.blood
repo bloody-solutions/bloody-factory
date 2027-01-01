@@ -1,0 +1,76 @@
+namespace bloody_factory
+
+@derive(std.Json)
+priv struct ChatMessage { role: str, content: str }
+
+@derive(std.Json)
+priv struct ChatFormat { type: str }
+
+@derive(std.Json)
+priv struct ChatCall {
+    model: str
+    messages: Vec<ChatMessage>
+    response_format: ChatFormat
+    stream: bool
+}
+
+@derive(std.Json)
+priv struct ChatBody { content: str }
+
+@derive(std.Json)
+priv struct ChatChoice { message: ChatBody, finish_reason: Option<str> }
+
+@derive(std.Json)
+priv struct ChatReply { choices: Vec<ChatChoice> }
+
+@derive(std.Json)
+priv struct ChatContext {
+    brief: str
+    kind: str
+    plan: Option<Plan>
+    target: Option<str>
+    feedback: Option<str>
+    files: Map<str, str>
+}
+
+priv fn chat_reply(response: str) -> str fails { Invalid } {
+    let bad = Invalid { message: "Expected a complete JSON response from the model." }
+    let reply = std.json.decode<ChatReply>(response) ?? { fail bad }
+    if reply.choices.is_empty() { fail bad }
+    let choice = reply.choices[0]
+    if (choice.finish_reason ?? "stop") != "stop" {
+        fail Invalid { message: "The model stopped early. Try a smaller task." }
+    }
+    let body = choice.message.content.trim()
+    if body.starts_with("```") {
+        let start = body.find("\n") ?? { fail bad }
+        let label = body[0..start].trim()
+        if (label != "```json" && label != "```") || !body.ends_with("```") { fail bad }
+        return body[start+1..body.len()-3].trim()
+    }
+    body
+}
+
+priv fn chat_payload(model: str, stage: str, req: Request, files: Map<str, str>) -> str fails { Invalid } {
+    let context = ChatContext {
+        brief: req.brief.clone(), kind: req.kind.clone(), plan: req.plan.clone(),
+        target: req.target.clone(), feedback: req.feedback.clone(), files: files.clone()
+    }
+    let call = ChatCall {
+        model: model.clone()
+        messages: [
+            ChatMessage { role: "system", content: prompt(stage, req)? },
+            ChatMessage { role: "user", content: std.json.encode(context) }
+        ]
+        response_format: ChatFormat { type: "json_object" }
+        stream: false
+    }
+    std.json.encode(call)
+}
+
+priv fn ask_model(stage: str, req: Request, files: Map<str, str>) -> str
+    needs { std.sys.Env, std.sys.Process } fails { Invalid } {
+    let cfg = model_config()?
+    let body = chat_payload(cfg.model, stage, req, files)?
+    chat_reply(model_post(cfg, body)?)?
+}

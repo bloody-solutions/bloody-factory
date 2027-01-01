@@ -1,0 +1,37 @@
+namespace bloody_factory
+
+priv fn job_event(job: Ticket, queue: str, state: str) needs { std.sys.Stdio } {
+    let id = job.id
+    let line = "{\"id\":\"$id\",\"queue\":\"$queue\",\"attempt\":${job.attempt},\"state\":\"$state\"}"
+    std.sys.Stdio.write_out("$line\n") ?? ()
+}
+
+
+priv fn consume(root: str, opts: Options) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Stdio, StoreSys }
+    fails { Invalid, std.sys.IoError } {
+    let runner = runner_for(opts)?
+    let budget = seconds_ns(opts.params.get("timeout") ?? "1800", 100, 86400)?
+    let poll = seconds_ns(opts.params.get("poll") ?? "2", 50, 3600)?
+    let queue = opts.params.get("queue") ?? "default"
+    let once = opts.params.contains("once")
+    let p: Map<str, str> = Map.new()
+    p.insert("queue", queue.clone())
+    p.insert("worker", "worker-${std.sys.Process.pid()}")
+    std.sys.Fs.make_dir_all("$root/artifacts")?
+    let signals = std.sys.Signals.open([.Term, .Int])?
+    defer std.sys.SignalWatcher.close(move signals) ?? ()
+    while std.sys.Signals.try_recv(signals)?.is_none() {
+        let row = store_action(root, "claim", p)?
+        if row.is_empty() {
+            if once || std.sys.Signals.wait(signals, .Some(poll))?.is_some() { break }
+            continue
+        }
+        let job = std.json.decode<Ticket>(row) ?? fail Invalid { message: "Invalid ticket." }
+        job_event(job, queue, "running")
+        let state = run_claim(root, runner, job, budget)?
+        job_event(job, queue, state)
+        if once { return if state == "done" { 0 } else if state == "review" { 3 } else { 1 } }
+    }
+    0
+}

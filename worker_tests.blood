@@ -1,0 +1,57 @@
+namespace bloody_factory
+
+priv fn test_cli(home: str, args: Vec<str>, code: u8 = 0) -> str
+    needs { std.sys.Process, std.sys.Fs } fails { Invalid, std.sys.IoError, std.Malformed } {
+    let cmd = std.sys.command(std.path.resolve("build/factory")?)
+    cmd.env = .Some(["BLOODY_HOME=$home", "PATH=/usr/bin:/bin", "HOME=$home"])
+    cmd.args = args.clone()
+    cmd.timeout_ns = 12000000000
+    let out = std.sys.run_bytes(cmd, 65536)?
+    if out.status != (std.sys.Exit.Code { code }) { fail Invalid { message: "Unexpected exit in ${args[0]}." } }
+    std.text.from_utf8(out.stdout)?
+}
+
+@derive(std.Json)
+priv struct Receipt { id: str }
+
+test "cold start, duplicate submission, pause, agent run and no-clobber export" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("worker-")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let args: Vec<str> = ["submit", r#"Keep $HOME literal"#, "--key", "a"]
+        let first = test_cli(root, args)?
+        assert first == test_cli(root, args)?
+        let id = std.json.decode<Receipt>(first)?.id
+        let _ = test_cli(root, ["pause"])?
+        let guide = "$root/AGENTS.md"
+        std.sys.write_text(guide, "Use metric units.")?
+        let run: Vec<str> = ["worker", "--once", "--instructions", guide.clone(), "--agent", "tee", "result.txt"]
+        let _ = test_cli(root, run)?
+        assert test_cli(root, ["show", id.clone()])?.contains("\"queued\"")
+        let _ = test_cli(root, ["resume"])?
+        assert test_cli(root, run)?.contains("\"done\"")
+        let path = "$root/agent.zip"
+        let export_args: Vec<str> = ["export", id.clone(), "-o", path.clone()]
+        let _ = test_cli(root, export_args)?
+        let _ = test_cli(root, export_args, 1)?
+        let unzip = std.sys.command("unzip")
+        unzip.args = ["-p", path, "result.txt"]
+        let body = std.text.from_utf8(bench_run(unzip)?)?
+        assert body.contains("Use metric units.")
+        assert body.contains(r#"Keep $HOME literal"#)
+    }
+}
+
+test "enforce a deadline, then accept the next job" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("timeout-")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let _ = test_cli(root, ["submit", "Run a task", "--attempts", "1"])?
+        let _ = test_cli(root, ["worker", "--once", "--timeout", "0.5", "--agent", "sleep", "20"], 1)?
+        assert test_cli(root, ["jobs"])?.contains("Job timed out")
+        let _ = test_cli(root, ["submit", "Build a Blood calculator"])?
+        assert test_cli(root, ["worker", "--once", "--demo"])?.contains("\"done\"")
+    }
+}

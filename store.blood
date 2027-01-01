@@ -1,0 +1,55 @@
+namespace bloody_factory
+
+// Retain the on-disk schema so that already queued work survives the upgrade.
+priv const JOB_SCHEMA: str = r#"CREATE TABLE IF NOT EXISTS jobs (
+    id TEXT PRIMARY KEY, series TEXT NOT NULL, retry_of TEXT UNIQUE,
+    queue TEXT NOT NULL, key TEXT, brief TEXT NOT NULL, kind TEXT NOT NULL,
+    attempts INTEGER NOT NULL, attempt INTEGER NOT NULL DEFAULT 0,
+    delay REAL NOT NULL, every REAL NOT NULL, state TEXT NOT NULL DEFAULT 'queued',
+    created_at REAL NOT NULL, updated_at REAL NOT NULL, available_at REAL NOT NULL,
+    worker TEXT, token TEXT, lease_until REAL, progress TEXT,
+    artifact TEXT, feedback TEXT, error TEXT,
+    UNIQUE (queue, key)
+)"#
+
+priv const RECOVER: str = r#"UPDATE jobs SET
+    state=CASE WHEN attempt>=attempts THEN 'failed' ELSE 'queued' END,
+    updated_at=?1, available_at=?1, lease_until=NULL, token=NULL,
+    progress=NULL, error='Worker lease expired'
+    WHERE state='running' AND lease_until<=?1"#
+
+priv fn db_begin(db: u64) -> str needs { StoreSys } fails { Invalid } {
+    let _ = db_sql(db, "BEGIN IMMEDIATE", [])?
+    let _ = db_sql(db, JOB_SCHEMA, [])?
+    let _ = db_sql(db, "CREATE TABLE IF NOT EXISTS paused (queue TEXT PRIMARY KEY)", [])?
+    let _ = db_sql(db, "CREATE INDEX IF NOT EXISTS ready ON jobs(queue,available_at) WHERE state='queued'", [])?
+    let _ = db_sql(db, "CREATE INDEX IF NOT EXISTS expiry ON jobs(lease_until) WHERE state='running'", [])?
+    let _ = db_sql(db, "CREATE UNIQUE INDEX IF NOT EXISTS active ON jobs(series) WHERE state IN ('queued','running')", [])?
+    // Read the clock only after taking the write lock.
+    let now = db_sql(db, "SELECT (julianday('now')-2440587.5)*86400.0", [])?
+    let _ = db_sql(db, RECOVER, [now.clone()])?
+    move now
+}
+
+priv fn store_action(root: str, op: str, params: Map<str, str>) -> str needs { StoreSys } fails { Invalid } {
+    let db = 0u64
+    let code = StoreSys.open(db_cstr(std.path.join(root, "jobs.sqlite3"))?, mut db)
+    // Closing an uncommitted connection rolls the transaction back.
+    defer db_close(db)
+    db_check(code)?
+    db_check(StoreSys.timeout(db, 10000))?
+    let now = db_begin(db)?
+    let queue = params.get("queue") ?? "default"
+    db_check_queue(queue)?
+    let result = match op {
+        "submit" => db_submit(db, now, queue, params)?
+        "jobs" => db_list(db, params)?
+        "pause" | "resume" | "stats" => db_stats(db, queue, op)?
+        "claim" => db_claim(db, now, queue, params.get("worker") ?? "")?
+        "heartbeat" | "finish" => db_update(db, now, op, params)?
+        "show" | "retry" | "cancel" => db_control(db, now, op, params.get("id") ?? "")?
+        _ => fail Invalid { message: "Unknown queue operation." }
+    }
+    let _ = db_sql(db, "COMMIT", [])?
+    move result
+}

@@ -2,4 +2,8 @@ Package {
     name: "bloody_factory"
     entry: "bloody_factory.main"
     toolchain: "0.0.30"
+    ffi: Ffi {
+        symbols: ["sqlite3_*", "umask", "getppid", "getpgrp", "kill"]
+        common: Link { libs: ["sqlite3"] }
+    }
 }

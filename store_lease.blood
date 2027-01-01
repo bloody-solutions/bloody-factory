@@ -1,0 +1,61 @@
+namespace bloody_factory
+
+priv const PICK_JOB: str = r#"SELECT id FROM jobs WHERE queue=?1 AND state='queued'
+    AND available_at<=?2 AND NOT EXISTS (SELECT 1 FROM paused WHERE queue=?1)
+    ORDER BY available_at,rowid LIMIT 1"#
+
+priv const LEASE_JOB: str = r#"UPDATE jobs SET state='running', attempt=attempt+1, worker=?3,
+    token=lower(hex(randomblob(32))), lease_until=?2+30, updated_at=?2, progress=NULL, error=NULL
+    WHERE id=?1"#
+
+priv const GET_TICKET: str = r#"SELECT json_object('id',id,'token',token,'brief',brief,
+    'kind',kind,'attempt',attempt) FROM jobs WHERE id=?1"#
+
+priv fn db_claim(db: u64, now: str, queue: str, worker: str) -> str needs { StoreSys } fails { Invalid } {
+    if !valid_label(worker, 200) { fail Invalid { message: "Invalid worker name." } }
+    let id = db_sql(db, PICK_JOB, [queue.clone(), now.clone()])?
+    if id.is_empty() { return "" }
+    let _ = db_sql(db, LEASE_JOB, [id.clone(), now.clone(), worker.clone()])?
+    db_sql(db, GET_TICKET, [id])?
+}
+
+priv const LEASE_HEARTBEAT: str = r#"UPDATE jobs SET updated_at=?3, lease_until=?3+30,
+    progress=coalesce(NULLIF(?4,''),progress) WHERE id=?1 AND token=?2 AND state='running'"#
+
+// Each failed attempt backs off for 5, 10, 20, ... seconds, capped at 5 minutes.
+priv const FINISH_JOB: str = r#"UPDATE jobs SET
+    state=CASE WHEN ?4='failed' AND attempt<attempts THEN 'queued' ELSE ?4 END,
+    available_at=CASE WHEN ?4='failed' AND attempt<attempts
+        THEN ?3 + min(300,5 << min(attempt-1,6)) ELSE ?3 END,
+    updated_at=?3, artifact=CASE WHEN ?4!='failed' THEN NULLIF(?5,'') END,
+    feedback=CASE WHEN ?4!='failed' THEN NULLIF(?6,'') END, error=NULLIF(?7,''),
+    progress=NULL, token=NULL, lease_until=NULL WHERE id=?1 AND token=?2 AND state='running'"#
+
+priv const REPEAT_JOB: str = r#"INSERT INTO jobs
+    (id,series,brief,kind,queue,attempts,delay,every,created_at,updated_at,available_at)
+    SELECT lower(hex(randomblob(16))),series,brief,kind,queue,attempts,every,every,?2,?2,?2+every
+    FROM jobs WHERE id=?1 AND state='done' AND every>0"#
+
+priv fn db_update(db: u64, now: str, op: str, p: Map<str, str>) -> str needs { StoreSys } fails { Invalid } {
+    let id = p.get("id") ?? ""
+    let token = p.get("token") ?? ""
+    if id.is_empty() || token.is_empty() { return "false" }
+    let args: Vec<str> = [id.clone(), token, now.clone()]
+    if op == "heartbeat" {
+        args.push(p.get("progress") ?? "")
+        let _ = db_sql(db, LEASE_HEARTBEAT, args)?
+    } else {
+        let state = p.get("state") ?? ""
+        if state != "done" && state != "review" && state != "failed" {
+            fail Invalid { message: "Unknown completion state." }
+        }
+        args.push(state)
+        args.push(p.get("artifact") ?? "")
+        args.push(p.get("feedback") ?? "")
+        args.push(p.get("error") ?? "")
+        let _ = db_sql(db, FINISH_JOB, args)?
+    }
+    if StoreSys.changes(db) != 1 { return "false" }
+    if op == "finish" { let _ = db_sql(db, REPEAT_JOB, [id, now.clone()])? }
+    "true"
+}

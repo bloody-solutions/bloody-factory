@@ -1,0 +1,60 @@
+namespace bloody_factory
+
+priv fn db_test_params() -> Map<str, str> {
+    let p: Map<str, str> = Map.new()
+    p.insert("brief", "Today's test.\nUse \"quoted\" text.")
+    p.insert("worker", "local-worker")
+    move p
+}
+
+test "reject invalid queue names, counts and intervals" {
+    for name in ["", "-a", ".service", "a/b", "one two", "one\n"] {
+        assert (try db_check_queue(name)).is_err()
+    }
+    db_check_queue("_a.b-c2")?
+    for value in ["-1", "2.5", "huge", "0", "101"] {
+        assert (try db_number(value, 1, 100)).is_err()
+    }
+    assert db_number("100", 1, 100)? == "100"
+}
+
+test "preserve user text, scope keys to queues and reject conflicting submissions" {
+    provide { StoreSys, std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let p = db_test_params()
+        p.insert("key", "x'; DROP TABLE jobs; --")
+        let first = store_action(root, "submit", p)?
+        assert store_action(root, "submit", p)? == first
+        p.insert("queue", "other")
+        assert store_action(root, "submit", p)? != first
+        let ticket = std.json.decode<Ticket>(store_action(root, "claim", p)?)?
+        assert ticket.brief == p.get("brief")?
+        let listing = store_action(root, "jobs", p)?
+        assert !listing.contains(ticket.token)
+        assert !listing.contains("Today's test")
+        p.insert("brief", "another project")
+        assert (try store_action(root, "submit", p)).is_err()
+    }
+}
+
+test "pause survives reopening the queue, while isolated queues stay live" {
+    provide { StoreSys, std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let p = db_test_params()
+        let _ = store_action(root, "submit", p)?
+        let _ = store_action(root, "pause", p)?
+        assert store_action(root, "stats", p)?.contains("\"paused\":true")
+        assert store_action(root, "claim", p)?.is_empty()
+        p.insert("queue", "other")
+        let _ = store_action(root, "submit", p)?
+        assert !store_action(root, "claim", p)?.is_empty()
+        p.insert("queue", "default")
+        let _ = store_action(root, "resume", p)?
+        assert !store_action(root, "claim", p)?.is_empty()
+        assert store_action(root, "claim", p)?.is_empty()
+    }
+}

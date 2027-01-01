@@ -1,27 +1,21 @@
 BLOOD ?= blood
-PYTHON ?= python3
-ENGINE = build/factory-engine
-.PHONY: all worker studio demo check clean
-all: $(ENGINE)
+FACTORY := build/factory
+export BLOOD_CPU ?= generic
+.PHONY: all check typecheck lint test benchmark clean
+all: $(FACTORY)
 
-$(ENGINE): $(wildcard *.blood)
+$(FACTORY): $(wildcard *.blood) Makefile
 	mkdir -p build
 	$(BLOOD) build -o $@
 
-worker: $(ENGINE)
-	$(PYTHON) -B factory.py worker $(ARGS)
-
-studio: $(ENGINE)
-	$(PYTHON) -B factory.py studio
-
-demo: $(ENGINE)
-	$(PYTHON) -B factory.py demo -o build/balcony.zip
-
-check: $(ENGINE)
+check: typecheck lint test
+typecheck:
 	$(BLOOD) check
+lint:
 	$(BLOOD) lint
+test: $(FACTORY)
 	$(BLOOD) test --engine native
-	$(PYTHON) -B -m unittest discover -v
-
+benchmark: $(FACTORY)
+	$(FACTORY) benchmark
 clean:
-	rm -f $(ENGINE)
+	rm -f $(FACTORY)

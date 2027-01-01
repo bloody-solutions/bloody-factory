@@ -1,43 +1,75 @@
 namespace bloody_factory
 
-priv fn read_input() -> str needs { std.sys.Stdio } fails { Invalid, std.sys.IoError, std.Malformed } {
-    let buf = std.bytes.Bytes.new()
-    while std.sys.Stdio.read_in(mut buf)? > 0 {
-        if buf.len() > 8388608 { fail Invalid { message: "Input exceeds 8 MiB." } }
+priv const HELP: str = r#"Bloody Factory
+
+  factory submit BRIEF [--queue NAME] [--key KEY] [--attempts N] [--delay SECONDS] [--every SECONDS]
+  factory worker [--queue NAME] [--once] [--timeout SECONDS] [--poll SECONDS]
+                 [--repo LOCAL_PATH] [--instructions AGENTS.md] [--agent COMMAND ARGS... | --demo]
+  factory jobs [--queue NAME] [--limit N]
+  factory stats|pause|resume [--queue NAME]
+  factory show|cancel|retry ID
+  factory export ID -o FILE.zip
+  factory create BRIEF [--kind TYPE] [--yes | --plan-only] [-o FILE.zip]
+  factory demo [-o FILE.zip]
+  factory benchmark
+
+Use - to read a brief from stdin. Model workers read BLOODY_MODEL and BLOODY_BASE_URL.
+"#
+
+priv fn run_cli(args: Vec<str>) -> u8
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Signals, Platform, StoreSys }
+    fails { Invalid, std.sys.IoError, std.Malformed, std.json.Bad } {
+    if args.is_empty() || args[0] == "--help" || args[0] == "help" {
+        std.sys.Stdio.write_out(HELP)?
+        return 0
     }
-    buf.to_str()?
+    if args[0] == "__attempt" { return attempt()? }
+    if args[0] == "__guard" && args.len() == 2 { return guard(args[1]) }
+    if args[0] == "benchmark" || args[0] == "benchmark-write" {
+        let s = if args[0] == "benchmark" { benchmark()? } else { benchmark_write()? }
+        std.sys.Stdio.write_out("$s\n")?
+        return 0
+    }
+    let stages: Vec<str> = ["validate", "check-review", "plan", "make", "review", "revise"]
+    if stages.contains(args[0]) {
+        let answer = dispatch(args[0], read_input()?)?
+        std.sys.Stdio.write_out("$answer\n")?
+        return 0
+    }
+    let opts = parse_cli(args)?
+    if (opts.params.get("brief") ?? "") == "-" {
+        if opts.op == "create" && !opts.params.contains("yes") && !opts.params.contains("plan-only") {
+            fail Invalid { message: "Use --yes or --plan-only with stdin." }
+        }
+        opts.params.insert("brief", read_input()?)
+    }
+    if opts.op == "demo" || opts.op == "create" { return create(opts)? }
+    let root = std.sys.Env.var("BLOODY_HOME") ??
+        std.path.join(std.sys.Env.var("HOME") ?? "", ".local/state/bloody-factory")
+    if !root.starts_with("/") { fail Invalid { message: "Set an absolute BLOODY_HOME." } }
+    std.sys.Fs.make_dir_all(root)?
+    if opts.op == "worker" { return consume(root, opts)? }
+    let row = store_action(root, if opts.op == "export" { "show" } else { opts.op.clone() }, opts.params)?
+    if opts.op == "export" {
+        let dest = opts.params.get("output") ?? fail Invalid { message: "Give -o FILE.zip." }
+        export_zip(root, row, dest)?
+        std.sys.Stdio.write_out("{\"path\":${std.json.encode(dest)}}\n")?
+    } else {
+        std.sys.Stdio.write_out("$row\n")?
+    }
+    0
 }
 
-priv fn dispatch(stage: str, input: str) -> str fails { Invalid, std.json.Bad } {
-    match stage {
-        "validate" => {
-            validate(std.json.decode<Plan>(input)?)?
-            "OK"
+pub fn main() -> u8 {
+    provide { Platform, StoreSys, std.sys.Host } {
+        let _ = Platform.mask(0o077)
+        try {
+            run_cli(std.os.args())?
+        } catch {
+            Invalid { message } => { std.sys.Stdio.eprintln(message); 1 }
+            std.json.Bad { .. } => { std.sys.Stdio.eprintln("Invalid JSON."); 1 }
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("Expected UTF-8 input."); 1 }
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("File or process I/O failed."); 1 }
         }
-        "check-review" => {
-            let assessment = std.json.decode<Assessment>(input)?
-            check_review(assessment.plan, assessment.review)?
-            "OK"
-        }
-        "plan" | "make" | "review" | "revise" => prompt(stage, std.json.decode<Request>(input)?)?
-        _ => fail Invalid { message: "Unknown factory stage." }
-    }
-}
-
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
-    let args = std.os.args()
-    if args.len() != 1 {
-        std.sys.Stdio.eprintln("Usage: factory-engine plan|make|review|revise|validate|check-review")
-        return 2
-    }
-    try {
-        let result = dispatch(args[0], read_input()?)?
-        std.sys.Stdio.write_out("$result\n")?
-        0
-    } catch {
-        Invalid { message } => { std.sys.Stdio.eprintln(message); 1 }
-        std.json.Bad { .. } => { std.sys.Stdio.eprintln("JSON does not match the requested stage."); 1 }
-        std.Malformed { .. } => { std.sys.Stdio.eprintln("Provide UTF-8 input."); 1 }
-        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("Could not read the request or write the result."); 1 }
     }
 }

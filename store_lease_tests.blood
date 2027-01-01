@@ -1,0 +1,64 @@
+namespace bloody_factory
+
+// Simulate lease expiry or a due retry without depending on wall-clock delays.
+priv fn db_test_due(root: str) needs { StoreSys } fails { Invalid } {
+    let db = 0u64
+    let code = StoreSys.open(db_cstr(std.path.join(root, "jobs.sqlite3"))?, mut db)
+    defer db_close(db)
+    db_check(code)?
+    let _ = db_sql(db, "UPDATE jobs SET lease_until=0,available_at=0", [])?
+}
+
+test "only current workers can renew leases or publish a result" {
+    provide { StoreSys, std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let p = db_test_params()
+        let _ = store_action(root, "submit", p)?
+        let ticket = std.json.decode<Ticket>(store_action(root, "claim", p)?)?
+        p.insert("id", ticket.id.clone())
+        p.insert("token", ticket.token.clone())
+        p.insert("state", "done")
+        p.insert("progress", "Planning")
+        assert store_action(root, "heartbeat", p)? == "true"
+        assert store_action(root, "show", p)?.contains("Planning")
+        db_test_due(root)?
+        let next = std.json.decode<Ticket>(store_action(root, "claim", p)?)?
+        assert next.id == ticket.id && next.token != ticket.token && next.attempt == 2
+        assert store_action(root, "heartbeat", p)? == "false"
+        assert store_action(root, "finish", p)? == "false"
+        p.insert("token", next.token.clone())
+        p.insert("artifact", "result.zip")
+        assert store_action(root, "finish", p)? == "true"
+        assert store_action(root, "show", p)?.contains("result.zip")
+        assert store_action(root, "finish", p)? == "false"
+    }
+}
+
+test "back off, exhaust attempts and allow one idempotent manual retry" {
+    provide { StoreSys, std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let p = db_test_params()
+        p.insert("attempts", "2")
+        p.insert("state", "failed")
+        let _ = store_action(root, "submit", p)?
+        let t = std.json.decode<Ticket>(store_action(root, "claim", p)?)?
+        p.insert("id", t.id.clone())
+        p.insert("token", t.token.clone())
+        assert store_action(root, "finish", p)? == "true"
+        assert store_action(root, "claim", p)?.is_empty()
+        db_test_due(root)?
+        let retry = std.json.decode<Ticket>(store_action(root, "claim", p)?)?
+        assert retry.attempt == 2
+        db_test_due(root)?
+        assert store_action(root, "claim", p)?.is_empty()
+        assert store_action(root, "show", p)?.contains("\"state\":\"failed\"")
+        let once = store_action(root, "retry", p)?
+        assert store_action(root, "retry", p)? == once
+        let child = std.json.decode<Ticket>(store_action(root, "claim", p)?)?
+        assert child.id != t.id && child.attempt == 1
+    }
+}

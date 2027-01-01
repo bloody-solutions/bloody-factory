@@ -1,0 +1,71 @@
+namespace bloody_factory
+
+// Stored ZIP entries keep binary patches exact. The date is 1 January 1980.
+priv fn zip_header(mut buf: std.bytes.Bytes, f: OutputFile, crc: u32) {
+    buf.push_u16_le(20)
+    buf.push_u16_le(0x800)
+    buf.push_u16_le(0)
+    buf.push_u16_le(0)
+    buf.push_u16_le(33)
+    buf.push_u32_le(crc)
+    buf.push_u32_le(f.data.len().to_u32())
+    buf.push_u32_le(f.data.len().to_u32())
+    buf.push_u16_le(f.name.len().to_u16())
+    buf.push_u16_le(0)
+}
+
+priv fn zip_name(s: str) -> bool {
+    if s.is_empty() || s.len() > 4096 || s.contains("\\") || s.contains(":") { return false }
+    for p in s.split("/") {
+        if p.is_empty() || p == "." || p == ".." || !display_text(p, false) { return false }
+    }
+    true
+}
+
+priv fn pack_zip(files: Vec<OutputFile>) -> std.bytes.Bytes fails { Invalid } {
+    if files.is_empty() || files.len() > 1000 { fail Invalid { message: "Expected 1 to 1000 files." } }
+    let used: Set<str> = Set.new()
+    let archive = std.bytes.Bytes.new()
+    let index = std.bytes.Bytes.new()
+    for f in files {
+        if !zip_name(f.name) || !used.insert(std.text.ascii_lower_str(f.name)) {
+            fail Invalid { message: "Illegal or duplicate archive path." }
+        }
+        if archive.len() + f.data.len() > 24 * 1024 * 1024 {
+            fail Invalid { message: "Archive too large." }
+        }
+        let crc = std.hash.crc32(f.data)
+        let offset = archive.len().to_u32()
+        archive.push_u32_le(0x04034b50)
+        zip_header(mut archive, f, crc)
+        archive.push_str(f.name)
+        archive.push_bytes(f.data)
+
+        index.push_u32_le(0x02014b50)
+        index.push_u16_le(0x0314)
+        zip_header(mut index, f, crc)
+        index.push_u16_le(0)
+        index.push_u16_le(0)
+        index.push_u16_le(0)
+        let mode: u32 = if f.executable { 0o100755 } else { 0o100644 }
+        index.push_u32_le(mode << 16)
+        index.push_u32_le(offset)
+        index.push_str(f.name)
+    }
+    let start = archive.len().to_u32()
+    archive.push_bytes(index.view_of())
+    archive.push_u32_le(0x06054b50)
+    archive.push_u32_le(0)
+    archive.push_u16_le(files.len().to_u16())
+    archive.push_u16_le(files.len().to_u16())
+    archive.push_u32_le(index.len().to_u32())
+    archive.push_u32_le(start)
+    archive.push_u16_le(0)
+    move archive
+}
+
+test "ZIP names cannot escape the archive or shadow another file" {
+    for s in ["../bad", "/root", "file/..", "x\\y", "x//y", "./file", "d:bad"] { assert !zip_name(s) }
+    let entries: Vec<OutputFile> = [OutputFile { name: "x", data: [1] }, OutputFile { name: "X", data: [2] }]
+    assert (try pack_zip(entries)).is_err()
+}

@@ -1,0 +1,58 @@
+namespace bloody_factory
+
+// The operator chooses argv. Only the prompt crosses from the queue to stdin.
+priv fn agent_prompt(base: str, guidance: str, job: Ticket) -> str {
+    let target = if base.is_empty() { "Create a new project." } else { "Update the project at $base." }
+    let body = "$target Project type: ${job.kind}. Work unattended in the current directory. "
+    body.push("Follow applicable AGENTS.md instructions. Write the requested files and check your work. ")
+    body.push("Keep secrets out of the result. Do not push or publish. Leave changes in the working tree.")
+    if !guidance.is_empty() { body.push("\n\nShared AGENTS.md instructions:\n$guidance") }
+    body.push("\n\nBrief:\n${job.brief}\n")
+    move body
+}
+
+priv fn agent_run(work: str, argv: Vec<str>, prompt_text: str)
+    needs { std.sys.Process, std.sys.Env } fails { Invalid, std.sys.IoError } {
+    if argv.is_empty() || argv[0].is_empty() || (argv[0].contains("/") && !argv[0].starts_with("/")) {
+        fail Invalid { message: "Give the agent's absolute path or a command on PATH." }
+    }
+    let cmd = std.sys.command(argv[0])
+    cmd.args = argv.slice(1, argv.len())
+    cmd.cwd = work.clone()
+    cmd.env = .Some(agent_env(false))
+    let options = std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true
+    }
+    let child = std.sys.spawn_io(cmd, options)?
+    if (try child.write_all(prompt_text)).is_err() {
+        std.sys.IoChild.abort(move child)
+        fail Invalid { message: "Couldn't send the brief to the agent." }
+    }
+    child.close_stdin()
+    let status = std.sys.IoChild.wait(move child)?
+    if status != (std.sys.Exit.Code { code: 0 }) { fail Invalid { message: "The agent exited unsuccessfully." } }
+}
+
+priv fn agent_in(work: str, argv: Vec<str>, repo: str, guidance: str, job: Ticket) -> Product
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    std.sys.Fs.create_dir(work)?
+    let base = agent_checkout(work, repo)?
+    let meta = std.path.join(work, ".git")
+    let before = std.sys.Fs.lstat(meta)?.file_id()
+    agent_run(work, argv, agent_prompt(base, guidance, job))?
+    if std.sys.Fs.lstat(work)?.kind != .Dir || before.is_none() ||
+        std.sys.Fs.lstat(meta)?.file_id() != before {
+        fail Invalid { message: "The agent replaced the workspace metadata." }
+    }
+    agent_collect(work, base)?
+}
+
+priv fn agent_product(argv: Vec<str>, repo: str, guidance: str, job: Ticket) -> Product
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Invalid } {
+    try {
+        agent_in("work", argv, repo, guidance, job)?
+    } catch {
+        std.sys.IoError { .. } => fail Invalid { message: "Check the agent command and workspace." }
+        _ => ?
+    }
+}

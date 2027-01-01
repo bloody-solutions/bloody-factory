@@ -1,0 +1,66 @@
+namespace bloody_factory
+
+priv extern service Platform {
+    fn mask(bits: u32) -> u32 = "umask"
+    fn parent() -> i32 = "getppid"
+    fn group() -> i32 = "getpgrp"
+    fn signal(pid: i32, number: i32) -> i32 = "kill"
+}
+
+@derive(std.Json)
+priv struct TaskInput { job: Ticket, config: Runner }
+
+@derive(std.Json)
+priv struct Report { state: str, error: str = "", feedback: str = "" }
+
+priv fn failed(reason: str) -> Report { Report { state: "failed", error: reason.clone() } }
+
+// This process inherits the read end of the supervisor's private pipe. EOF
+// means the supervisor died. Only signal our own dedicated attempt group.
+priv fn guard(owner: str) -> u8 needs { Platform, std.sys.Stdio } {
+    let group = Platform.group()
+    if group <= 1 || group != Platform.parent() || "$group" != owner { return 1 }
+    let buf = std.bytes.Bytes.new()
+    let _ = std.sys.Stdio.read_in(mut buf) ?? 0
+    let _ = Platform.signal(-group, 9)
+    1
+}
+
+priv fn produce(task: TaskInput) -> Report
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let cfg = task.config
+    let job = task.job
+    let product = if cfg.argv.is_empty() {
+        if cfg.demo && job.brief.trim() != "Build a Blood calculator" {
+            fail Invalid { message: "Use the fixed demo brief only." }
+        }
+        model_product(job.brief, job.kind, cfg.demo)?
+    } else {
+        agent_product(cfg.argv, cfg.repo, load_guide(cfg.guidance)?, job)?
+    }
+    let data = pack_zip(product.files)?
+    std.sys.Fs.write_durable("output.zip", data.view_of(), .Stable)?
+    Report { state: if product.review { "review" } else { "done" }, feedback: product.feedback.clone() }
+}
+
+priv fn attempt() -> u8 needs { Platform, std.sys.Fs, std.sys.Process, std.sys.Env }
+    fails { Invalid, std.sys.IoError } {
+    let me = std.sys.Process.pid()
+    if Platform.group() != me.to_i32() { fail Invalid { message: "Expected a private process group." } }
+    let command = std.sys.command(std.sys.Process.self_path()?)
+    command.args = ["__guard", "$me"]
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions {
+        stdin: .Inherit, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true
+    })?
+    defer std.sys.IoChild.abort(move child)
+    let input = text_file("input.json", 1048576)?
+    let task = std.json.decode<TaskInput>(input) ?? fail Invalid { message: "Invalid attempt input." }
+    let report = try {
+        produce(task)?
+    } catch {
+        Invalid { message } => failed(message)
+        std.sys.IoError { .. } => failed("Could not write result.")
+    }
+    std.sys.Fs.write_atomic("report.json", std.json.encode(report))?
+    0
+}

@@ -1,0 +1,76 @@
+namespace bloody_factory
+
+priv struct Options {
+    op: str
+    params: Map<str, str>
+    argv: Vec<str>
+}
+
+priv fn flags_for(op: str) -> str fails { Invalid } {
+    match op {
+        "submit" => " kind queue key attempts delay every "
+        "jobs" => " queue limit "
+        "show" | "cancel" | "retry" => ""
+        "pause" | "resume" | "stats" => " queue "
+        "worker" => " queue once poll timeout agent instructions repo demo "
+        "export" | "demo" => " output "
+        "create" => " kind output yes plan-only "
+        _ => fail Invalid { message: "Unknown command. Run factory --help." }
+    }
+}
+
+priv fn parse_cli(args: Vec<str>) -> Options fails { Invalid } {
+    let op = args[0]
+    let allowed = flags_for(op)?
+    let opts = Options { op: op.clone(), params: Map.new(), argv: [] }
+    let operand = match op {
+        "submit" | "create" => "brief"
+        "show" | "cancel" | "retry" | "export" => "id"
+        _ => ""
+    }
+    let i = 1u64
+    while i < args.len() {
+        let word = args[i]
+        i += 1
+        if word == "-" || !word.starts_with("-") {
+            if operand.is_empty() || opts.params.contains(operand) { fail Invalid { message: "Unexpected argument." } }
+            opts.params.insert(operand.clone(), word.clone())
+            continue
+        }
+        let name = match word {
+            "-o" => "output"
+            "-y" => "yes"
+            _ => {
+                if !word.starts_with("--") { fail Invalid { message: "Unknown flag." } }
+                word[2..word.len()].clone()
+            }
+        }
+        if name.is_empty() || name.contains(" ") || !allowed.contains(" $name ") || opts.params.contains(name) {
+            fail Invalid { message: "Unknown or repeated option for $op." }
+        }
+        if name == "once" || name == "yes" || name == "demo" || name == "plan-only" {
+            opts.params.insert(name.clone(), "true")
+            continue
+        }
+        if i >= args.len() { fail Invalid { message: "Missing argument after --$name." } }
+        if name == "agent" {
+            opts.argv = args.slice(i, args.len())
+            break
+        }
+        opts.params.insert(name.clone(), args[i].clone())
+        i += 1
+    }
+    if !operand.is_empty() && !opts.params.contains(operand) {
+        fail Invalid { message: "Missing $operand for $op." }
+    }
+    move opts
+}
+
+test "submitters cannot choose what program a worker runs" {
+    assert (try parse_cli(["submit", "brief", "--agent", "f"])).is_err()
+    assert (try parse_cli(["worker", "--agent"])).is_err()
+    assert (try parse_cli(["worker", "--queue", "a", "--queue", "b"])).is_err()
+    let opts = parse_cli(["worker", "--once", "--agent", "tool", "--queue", "a b"])?
+    assert opts.argv[2] == "a b"
+    assert !opts.params.contains("queue")
+}

@@ -1,0 +1,14 @@
+namespace bloody_factory
+
+priv struct OutputFile { name: str, data: Vec<u8>, executable: bool = false }
+
+priv struct Product { files: Vec<OutputFile>, feedback: str = "", review: bool = false }
+
+@derive(std.Json)
+priv struct Ticket {
+    id: str
+    token: str
+    brief: str
+    kind: str
+    attempt: u64
+}

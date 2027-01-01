@@ -1,0 +1,43 @@
+namespace bloody_factory
+
+priv fn model_demo() -> Product {
+    let package_text = r#"Package {
+    name: "adder"
+    entry: "adder.main"
+    toolchain: "0.0.30"
+}
+"#
+    let source = r#"namespace adder
+
+priv fn sum(a: u64, b: u64) -> u64 { a + b }
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() != 2 {
+        std.sys.Stdio.eprintln("Pass two non-negative whole numbers.")
+        return 2
+    }
+    let a = std.num.parse_u64(args[0]) ?? { return 2 }
+    let b = std.num.parse_u64(args[1]) ?? { return 2 }
+    if b > std.u64.MAX - a {
+        std.sys.Stdio.eprintln("This sum is too large.")
+        return 2
+    }
+    std.sys.Stdio.write_out("${sum(a, b)}\n") ?? { return 1 }
+    0
+}
+
+test "add two numbers" {
+    assert sum(20, 22) == 42
+}
+"#
+    let readme = "# Adder\n\nRun `blood test`, then `blood run -- 20 22`. Expect 42.\n"
+    Product {
+        files: [
+            OutputFile { name: "package.blood", data: std.bytes.of_str(package_text) },
+            OutputFile { name: "main.blood", data: std.bytes.of_str(source) },
+            OutputFile { name: "README.md", data: std.bytes.of_str(readme) }
+        ]
+        feedback: "Offline example. No model was contacted."
+    }
+}

@@ -1,0 +1,65 @@
+namespace bloody_factory
+
+// Send the key and request body through the child's standard input. Neither
+// appears in process arguments or a temporary file. No shell is involved.
+priv fn curl_config(key: str, payload: str) -> str {
+    let input = ""
+    if !key.is_empty() {
+        input.push("header = ${std.json.encode("Authorization: Bearer $key")}\n")
+    }
+    input.push("data-raw = ${std.json.encode(payload)}\n")
+    input
+}
+
+priv fn model_http(answer: str) -> str fails { Invalid } {
+    let size = answer.len()
+    if size < 4 || answer.byte(size-4) != 10 { fail Invalid { message: "Missing HTTP response code." } }
+    let status = answer[size-3..size]
+    let n = std.num.parse_u64(status) ?? 0
+    if n < 200 || n >= 300 { fail Invalid { message: "Model server returned HTTP $n." } }
+    answer[0..size-4].clone()
+}
+
+priv fn model_post(cfg: ModelConfig, payload: str) -> str needs { std.sys.Process } fails { Invalid } {
+    let cmd = std.sys.command("curl")
+    cmd.timeout_ns = 125000000000
+    cmd.args = [
+        "-q", "--silent", "--globoff", "--proto", "=https,http", "--max-redirs", "0",
+        "--connect-timeout", "15", "--max-time", "120", "--max-filesize", "4194304",
+        "--header", "Content-Type: application/json", "--header", "Accept: application/json",
+        "--write-out", "\\n%{http_code}", "--url", cfg.url.clone(), "--config", "-"
+    ]
+    cmd.env = .Some(["PATH=/usr/bin:/bin"])
+    let opts = std.sys.SpawnOptions.piped()
+    opts.own_group = false
+    opts.stderr = .Null
+    let child = std.sys.spawn_io(cmd, opts) ?? {
+        fail Invalid { message: "Could not start curl. Install curl and check PATH." }
+    }
+    let sent = try child.write_all(curl_config(cfg.key, payload))
+    if sent.is_err() {
+        std.sys.IoChild.abort(move child)
+        fail Invalid { message: "Could not send the model request." }
+    }
+    child.close_stdin()
+    let bytes = std.bytes.Bytes.new()
+    while true {
+        let count = child.read_stdout_some(mut bytes) ?? {
+            std.sys.IoChild.abort(move child)
+            fail Invalid { message: "Could not read the model response." }
+        }
+        if bytes.len() > 4194308 {
+            std.sys.IoChild.abort(move child)
+            fail Invalid { message: "The model response exceeds 4 MiB." }
+        }
+        if count == 0 { break }
+    }
+    let status = std.sys.IoChild.close_exit(move child) ?? {
+        fail Invalid { message: "The model connection timed out or closed." }
+    }
+    if status != .Code(0) {
+        fail Invalid { message: "Model request failed. Check connectivity and the 4 MiB response limit." }
+    }
+    let text = bytes.to_str() ?? { fail Invalid { message: "Expected a UTF-8 model response." } }
+    model_http(text)?
+}

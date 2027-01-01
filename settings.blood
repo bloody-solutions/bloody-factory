@@ -1,0 +1,76 @@
+namespace bloody_factory
+
+@derive(std.Json)
+priv struct Runner {
+    argv: Vec<str>
+    repo: str
+    guidance: str
+    demo: bool
+}
+
+priv fn seconds_ns(text: str, min_ms: u64, max_seconds: u64) -> u64 fails { Invalid } {
+    let parts = text.split(".")
+    let bad = Invalid { message: "Use seconds with up to three decimal places." }
+    if parts.len() > 2 { fail bad }
+    let whole = std.num.parse_u64(parts[0]) ?? fail bad
+    if whole > max_seconds { fail bad }
+    let ms = whole * 1000
+    if parts.len() == 2 {
+        let n = parts[1].len()
+        if n == 0 || n > 3 { fail bad }
+        let factor: u64 = if n == 1 { 100 } else if n == 2 { 10 } else { 1 }
+        ms += (std.num.parse_u64(parts[1]) ?? fail bad) * factor
+    }
+    if ms < min_ms || ms > max_seconds * 1000 { fail Invalid { message: "Duration outside worker limits." } }
+    ms * 1000000
+}
+
+priv fn runner_for(opts: Options) -> Runner needs { std.sys.Env, std.sys.Fs } fails { Invalid } {
+    let demo = opts.params.contains("demo")
+    let argv = opts.argv.clone()
+    if demo {
+        if !argv.is_empty() || opts.params.contains("repo") || opts.params.contains("instructions") {
+            fail Invalid { message: "Use --demo on its own queue." }
+        }
+        return Runner { argv: [], repo: "", guidance: "", demo: true }
+    }
+    if argv.is_empty() {
+        if std.sys.Env.var("BLOODY_AGENT") is .Some(s) {
+            argv = std.json.decode<Vec<str>>(s) ?? fail Invalid { message: "BLOODY_AGENT must be a JSON command array." }
+            if argv.is_empty() { fail Invalid { message: "Set a non-empty agent command." } }
+        }
+    }
+    let repo = opts.params.get("repo") ?? (std.sys.Env.var("BLOODY_REPO") ?? "")
+    let guide = opts.params.get("instructions") ?? (std.sys.Env.var("BLOODY_INSTRUCTIONS") ?? "")
+    if argv.is_empty() {
+        if !repo.is_empty() || !guide.is_empty() { fail Invalid { message: "A checkout or shared guide needs a CLI agent." } }
+        model_ready()?
+        if std.sys.which("curl", .BinaryOnly).is_none() { fail Invalid { message: "Install curl." } }
+    } else {
+        let binary = std.sys.which(argv[0], .BinaryOnly) ?? fail Invalid { message: "Cannot find the agent executable." }
+        argv[0] = std.path.resolve(binary) ?? fail Invalid { message: "Invalid agent executable." }
+        if std.sys.which("git", .BinaryOnly).is_none() { fail Invalid { message: "Install Git." } }
+        if !repo.is_empty() {
+            repo = std.path.resolve(repo) ?? fail Invalid { message: "Cannot resolve repository." }
+            if !(std.sys.Fs.exists("$repo/.git") ?? false) { fail Invalid { message: "Expected a local Git checkout." } }
+        }
+        if !guide.is_empty() {
+            guide = std.path.resolve(guide) ?? fail Invalid { message: "Cannot resolve shared AGENTS.md." }
+            let _ = load_guide(guide)?
+        }
+    }
+    Runner { argv, repo, guidance: guide, demo: false }
+}
+
+priv fn load_guide(path: str) -> str needs { std.sys.Fs } fails { Invalid } {
+    if path.is_empty() { return "" }
+    let s = text_file(path, 32768)?
+    if s.trim().is_empty() || s.contains("\0") { fail Invalid { message: "Invalid shared guide." } }
+    move s
+}
+
+test "worker timeouts are bounded and exact" {
+    assert seconds_ns("0.1", 50, 900)? == 100000000
+    assert (try seconds_ns("nan", 50, 900)).is_err()
+    assert (try seconds_ns("0", 50, 900)).is_err()
+}

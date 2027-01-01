@@ -34,7 +34,7 @@ test "reject absolute paths, traversal, hidden files and aliasing devices" {
         "src/com9.report.txt", "lpt0/dev", "LPT1.txt", "com2", "sub/file./foo",
     ]
     for path in bad { assert !safe_path(path) }
-    assert safe_path("scripts/_v1/COM10.parser-test.py")
+    assert safe_path("scripts/_v1/COM10.parser-test.blood")
     assert safe_path("data/nulled.txt")
     assert safe_path("Makefile")
 }
@@ -93,71 +93,4 @@ test "bound titles and purposes using UTF-8 bytes" {
     validate(p)?
     p.files[0].purpose.push("x")
     assert (try validate(p)).is_err()
-}
-
-test "accept pass or actionable revision, reject contradictions" {
-    let p = example()
-    let r = Review { verdict: "pass", feedback: "", paths: [] }
-    check_review(p, r)?
-    r.paths.push("index.html")
-    assert (try check_review(p, r)).is_err()
-    r.verdict = "revise"
-    assert (try check_review(p, r)).is_err()
-    r.feedback = std.text.from_scalar(27)
-    assert (try check_review(p, r)).is_err()
-    r.feedback = "Add a title.\nFix the navigation."
-    check_review(p, r)?
-    r.paths.push("index.html")
-    assert (try check_review(p, r)).is_err()
-    r.paths[1] = "README.md"
-    assert (try check_review(p, r)).is_err()
-    r.paths[1] = "STYLE.CSS"
-    assert (try check_review(p, r)).is_err()
-    r.paths[1] = "style.css"
-    check_review(p, r)?
-    r.paths = []
-    assert (try check_review(p, r)).is_err()
-    r.verdict = "done"
-    assert (try check_review(p, r)).is_err()
-}
-
-test "check-review also validates the underlying plan" {
-    let pair = Assessment { plan: example(), review: Review { verdict: "pass", feedback: "", paths: [] } }
-    assert dispatch("check-review", std.json.encode(pair))? == "OK"
-    pair.plan.files[0].path = "../outside"
-    assert (try check_review(pair.plan, pair.review)).is_err()
-    pair.plan = example()
-    for _ in 0..4097 { pair.review.feedback.push("a") }
-    assert (try check_review(pair.plan, pair.review)).is_err()
-}
-
-test "choose project and file guidance without promoting user text into instructions" {
-    let p = example()
-    let request = Request { kind: "website", brief: "untrusted brief", plan: .Some(p), target: .Some("index.html"), feedback: .Some("untrusted review") }
-    let input = std.json.encode(request)
-    let create = dispatch("make", input)?
-    assert create.contains("index.html")
-    assert create.contains("HTML document")
-    assert create.contains("responsive")
-    assert !create.contains("untrusted")
-    assert dispatch("review", input)?.contains("verdict")
-    let fix = dispatch("revise", input)?
-    assert fix.contains("Revise only index.html")
-    assert !fix.contains("untrusted")
-    assert dispatch("plan", r#"{"kind":"document","brief":"New feature"}"#)?.contains("intended reader")
-    assert !dispatch("plan", r#"{"kind":"untrusted kind","brief":"A"}"#)?.contains("untrusted")
-}
-
-test "guard stage prerequisites and generation targets" {
-    let input = r#"{"kind":"auto","brief":"A new project"}"#
-    for stage in ["make", "review", "revise", "unsupported"] {
-        let result: Option<str> = try dispatch(stage, input)
-        assert result == .None
-    }
-    let req = Request { kind: "app", brief: "A", plan: .Some(example()), target: .Some("outside"), feedback: .None }
-    assert (try prompt("make", req)).is_err()
-    req.target = .Some("index.html")
-    assert (try prompt("revise", req)).is_err()
-    req.brief = ""
-    assert (try prompt("plan", req)).is_err()
 }

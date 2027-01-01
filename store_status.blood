@@ -1,0 +1,72 @@
+namespace bloody_factory
+
+// Omit the lease token from every public query, and briefs from job listings.
+priv const JOB_FIELDS: str = r#"'id',id,'series',series,'retry_of',retry_of,
+    'queue',queue,'key',key,'kind',kind,'attempts',attempts,'attempt',attempt,
+    'delay',delay,'every',every,'state',state,'created_at',created_at,
+    'updated_at',updated_at,'available_at',available_at,'worker',worker,
+    'lease_until',lease_until,'progress',progress,'artifact',artifact,
+    'feedback',feedback,'error',error"#
+
+priv fn db_show(db: u64, id: str) -> str needs { StoreSys } fails { Invalid } {
+    let sql = "SELECT json_object($JOB_FIELDS,'brief',brief) FROM jobs WHERE id=?1"
+    let job = db_sql(db, sql, [id.clone()])?
+    if job.is_empty() { fail Invalid { message: "Unknown job." } }
+    move job
+}
+
+priv fn db_list(db: u64, p: Map<str, str>) -> str needs { StoreSys } fails { Invalid } {
+    let queue = p.get("queue") ?? ""
+    let limit = db_number(p.get("limit") ?? "20", 1, 1000)?
+    let sql = "SELECT json_group_array(json_object($JOB_FIELDS)) FROM (
+        SELECT * FROM jobs WHERE (?1='' OR queue=?1) ORDER BY rowid DESC LIMIT ?2)"
+    db_sql(db, sql, [queue, limit])?
+}
+
+priv const QUEUE_COUNTS: str = r#"SELECT json_object('queue',?1,
+    'paused',json(CASE WHEN EXISTS (SELECT 1 FROM paused WHERE queue=?1) THEN 'true' ELSE 'false' END),
+    'counts',json_object('queued',COUNT(*) FILTER (WHERE state='queued'),
+    'running',COUNT(*) FILTER (WHERE state='running'),
+    'done',COUNT(*) FILTER (WHERE state='done'),
+    'review',COUNT(*) FILTER (WHERE state='review'),
+    'failed',COUNT(*) FILTER (WHERE state='failed'),
+    'cancelled',COUNT(*) FILTER (WHERE state='cancelled'))) FROM jobs WHERE queue=?1"#
+
+priv fn db_stats(db: u64, queue: str, op: str) -> str needs { StoreSys } fails { Invalid } {
+    if op == "pause" {
+        let _ = db_sql(db, "INSERT OR IGNORE INTO paused VALUES (?1)", [queue.clone()])?
+    }
+    if op == "resume" {
+        let _ = db_sql(db, "DELETE FROM paused WHERE queue=?1", [queue.clone()])?
+    }
+    db_sql(db, QUEUE_COUNTS, [queue.clone()])?
+}
+
+priv const CANCEL_ACTIVE: str = r#"SELECT id FROM jobs
+    WHERE series=(SELECT series FROM jobs WHERE id=?1) AND state IN ('queued','running')"#
+
+priv const CANCEL_JOB: str = r#"UPDATE jobs SET state='cancelled', updated_at=?2,
+    token=NULL,lease_until=NULL,progress=NULL WHERE id=?1"#
+
+priv const RETRY_JOB: str = r#"INSERT INTO jobs
+    (id,series,retry_of,brief,kind,queue,attempts,delay,every,created_at,updated_at,available_at)
+    SELECT ?2,?2,id,brief,kind,queue,attempts,0,0,?3,?3,?3 FROM jobs WHERE id=?1 AND state='failed'"#
+
+priv fn db_control(db: u64, now: str, op: str, id: str) -> str needs { StoreSys } fails { Invalid } {
+    if op == "cancel" {
+        let active = db_sql(db, CANCEL_ACTIVE, [id.clone()])?
+        if !active.is_empty() {
+            let _ = db_sql(db, CANCEL_JOB, [active.clone(), now.clone()])?
+            return db_show(db, active)?
+        }
+    }
+    if op == "retry" {
+        let prior = db_sql(db, "SELECT id FROM jobs WHERE retry_of=?1", [id.clone()])?
+        if !prior.is_empty() { return db_show(db, prior)? }
+        let next = db_sql(db, "SELECT lower(hex(randomblob(16)))", [])?
+        let _ = db_sql(db, RETRY_JOB, [id.clone(), next.clone(), now.clone()])?
+        if StoreSys.changes(db) == 0 { fail Invalid { message: "Only a failed job can be retried." } }
+        return db_show(db, next)?
+    }
+    db_show(db, id)?
+}

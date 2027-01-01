@@ -1,0 +1,53 @@
+namespace bloody_factory
+
+test "recurrence waits for success and cancelling an older id stops the new job" {
+    provide { StoreSys, std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let p = db_test_params()
+        p.insert("every", "3600")
+        p.insert("state", "done")
+        let _ = store_action(root, "submit", p)?
+        let first = std.json.decode<Ticket>(store_action(root, "claim", p)?)?
+        p.insert("id", first.id.clone())
+        p.insert("token", first.token.clone())
+        assert store_action(root, "claim", p)?.is_empty()
+        assert store_action(root, "finish", p)? == "true"
+        assert store_action(root, "stats", p)?.contains("\"queued\":1")
+        assert store_action(root, "claim", p)?.is_empty()
+        db_test_due(root)?
+        let child = std.json.decode<Ticket>(store_action(root, "claim", p)?)?
+        assert child.id != first.id
+        assert store_action(root, "cancel", p)?.contains(child.id)
+        assert store_action(root, "show", p)?.contains("\"state\":\"done\"")
+        p.insert("id", child.id.clone())
+        p.insert("token", child.token.clone())
+        assert store_action(root, "finish", p)? == "false"
+        assert store_action(root, "show", p)?.contains("\"state\":\"cancelled\"")
+        assert store_action(root, "stats", p)?.contains("\"queued\":0")
+    }
+}
+
+test "a review hold stops recurrence and preserves feedback" {
+    provide { StoreSys, std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let p = db_test_params()
+        p.insert("delay", "300")
+        p.insert("every", "3600")
+        p.insert("state", "review")
+        p.insert("feedback", "Fix the link.")
+        let _ = store_action(root, "submit", p)?
+        assert store_action(root, "claim", p)?.is_empty()
+        db_test_due(root)?
+        let t = std.json.decode<Ticket>(store_action(root, "claim", p)?)?
+        p.insert("id", t.id.clone())
+        p.insert("token", t.token.clone())
+        assert store_action(root, "finish", p)? == "true"
+        assert store_action(root, "show", p)?.contains("Fix the link.")
+        assert store_action(root, "stats", p)?.contains("\"queued\":0")
+        assert (try store_action(root, "retry", p)).is_err()
+    }
+}
