@@ -1,0 +1,43 @@
+namespace bloody_factory
+
+priv fn read_input() -> str needs { std.sys.Stdio } fails { Invalid, std.sys.IoError, std.Malformed } {
+    let buf = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut buf)? > 0 {
+        if buf.len() > 8388608 { fail Invalid { message: "Input exceeds 8 MiB." } }
+    }
+    buf.to_str()?
+}
+
+priv fn dispatch(stage: str, input: str) -> str fails { Invalid, std.json.Bad } {
+    match stage {
+        "validate" => {
+            validate(std.json.decode<Plan>(input)?)?
+            "OK"
+        }
+        "check-review" => {
+            let assessment = std.json.decode<Assessment>(input)?
+            check_review(assessment.plan, assessment.review)?
+            "OK"
+        }
+        "plan" | "make" | "review" | "revise" => prompt(stage, std.json.decode<Request>(input)?)?
+        _ => fail Invalid { message: "Unknown factory stage." }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() != 1 {
+        std.sys.Stdio.eprintln("Usage: factory-engine plan|make|review|revise|validate|check-review")
+        return 2
+    }
+    try {
+        let result = dispatch(args[0], read_input()?)?
+        std.sys.Stdio.write_out("$result\n")?
+        0
+    } catch {
+        Invalid { message } => { std.sys.Stdio.eprintln(message); 1 }
+        std.json.Bad { .. } => { std.sys.Stdio.eprintln("JSON does not match the requested stage."); 1 }
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("Provide UTF-8 input."); 1 }
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("Could not read the request or write the result."); 1 }
+    }
+}

@@ -1,0 +1,126 @@
+namespace bloody_factory
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct FileSpec { path: str, purpose: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Plan { title: str, files: Vec<FileSpec> }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Review { verdict: str, feedback: str, paths: Vec<str> }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Assessment { plan: Plan, review: Review }
+
+priv struct Invalid { message: str }
+
+// A plan is also the export manifest. Use a portable subset of filenames so
+// that extracting an archive on another platform cannot merge its entries.
+priv fn portable(part: str) -> bool {
+    if part.is_empty() || part.len() > 80 || part.ends_with(".") { return false }
+    for i in 0..part.len() {
+        let c = part.byte(i)
+        if std.text.is_ascii_alnum(c) || c == '_' { continue }
+        if i == 0 || (c != '.' && c != '-') { return false }
+    }
+    let stem = std.text.ascii_lower_str(part.split(".")[0])
+    if stem == "con" || stem == "prn" || stem == "aux" || stem == "nul" { return false }
+    if stem.len() == 4 && (stem.starts_with("com") || stem.starts_with("lpt")) {
+        return !std.text.is_ascii_digit(stem.byte(3))
+    }
+    true
+}
+
+priv fn safe_path(path: str) -> bool {
+    if path.is_empty() || path.len() > 160 || path.ends_with("/") { return false }
+    for part in path.split("/") {
+        if !portable(part) { return false }
+    }
+    true
+}
+
+priv fn conflict(a: str, b: str) -> bool {
+    let x = a.split("/")
+    let y = b.split("/")
+    for i in 0..x.len() {
+        if i >= y.len() { return true }
+        if x[i] == y[i] { continue }
+        // Case variants of a common directory would split one project in two.
+        return std.text.eq_ignore_ascii_case(x[i], y[i])
+    }
+    true
+}
+
+// Titles, purposes and reviews may be displayed in a terminal.
+priv fn display_text(s: str, multiline: bool) -> bool {
+    for c in s.chars() {
+        if multiline && (c == 9 || c == 10 || c == 13) { continue }
+        if c < 32 || (c >= 127 && c <= 159) { return false }
+        if (c >= 0x2028 && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069) { return false }
+    }
+    true
+}
+
+priv fn valid_label(s: str, limit: u64) -> bool {
+    s.len() <= limit && !s.trim().is_empty() && display_text(s, false)
+}
+
+priv fn validate(plan: Plan) fails { Invalid } {
+    if !valid_label(plan.title, 120) {
+        fail Invalid { message: "Give the project a short, single-line title of at most 120 bytes." }
+    }
+    if plan.files.is_empty() || plan.files.len() > 16 {
+        fail Invalid { message: "Plan 1 to 16 files." }
+    }
+    for i in 0..plan.files.len() {
+        let file = plan.files[i]
+        if !safe_path(file.path) {
+            fail Invalid { message: "File ${i + 1} needs a portable relative path." }
+        }
+        if !valid_label(file.purpose, 500) {
+            fail Invalid { message: "Give file ${i + 1} a single-line purpose of at most 500 bytes." }
+        }
+        for j in 0..i {
+            if conflict(file.path, plan.files[j].path) {
+                fail Invalid { message: "Paths for files ${j + 1} and ${i + 1} conflict." }
+            }
+        }
+    }
+}
+
+priv fn in_plan(plan: Plan, path: str) -> bool {
+    for file in plan.files {
+        if file.path == path { return true }
+    }
+    false
+}
+
+priv fn check_review(plan: Plan, review: Review) fails { Invalid } {
+    validate(plan)?
+    if review.feedback.len() > 4096 || !display_text(review.feedback, true) {
+        fail Invalid { message: "Use plain feedback of at most 4096 bytes." }
+    }
+    match review.verdict {
+        "pass" => {
+            if !review.paths.is_empty() {
+                fail Invalid { message: "A passing review must have an empty paths list." }
+            }
+        }
+        "revise" => {
+            if review.paths.is_empty() || review.paths.len() > plan.files.len() || review.feedback.trim().is_empty() {
+                fail Invalid { message: "A revision needs specific feedback and a list of affected files." }
+            }
+            let seen: Set<str> = Set.new()
+            for path in review.paths {
+                if !in_plan(plan, path) || !seen.insert(path.clone()) {
+                    fail Invalid { message: "Name each affected file once, exactly as it appears in the plan." }
+                }
+            }
+        }
+        _ => fail Invalid { message: "Choose pass or revise as the verdict." }
+    }
+}
